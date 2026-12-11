@@ -678,6 +678,7 @@ fn a_provider_that_frees_the_space_itself_is_asked_to() {
     let stop = done.clone();
     let worker = std::thread::spawn(move || {
         let mut sent_away = Vec::new();
+        let mut refused = None;
         while !stop.load(std::sync::atomic::Ordering::Relaxed) {
             for file in &files {
                 let attributes = attributes(file);
@@ -689,9 +690,13 @@ fn a_provider_that_frees_the_space_itself_is_asked_to() {
                             step(&format!("{} sent away", file.display()));
                             sent_away.push(file.clone());
                         }
-                        Err(code) => {
-                            step(&format!("{} not sent away: 0x{code:08X}", file.display()))
+                        // Said once for each answer: it is asked again
+                        // twenty times a second.
+                        Err(code) if refused != Some(code) => {
+                            refused = Some(code);
+                            step(&format!("{} not sent away: 0x{code:08X}", file.display()));
                         }
+                        Err(_) => {}
                     }
                 }
             }
