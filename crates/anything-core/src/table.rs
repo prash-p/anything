@@ -32,6 +32,8 @@ pub const NO_ENTRY: u32 = u32::MAX;
 const FLAG_DIR: u8 = 1 << 0;
 const FLAG_DELETED: u8 = 1 << 1;
 const FLAG_SEEN: u8 = 1 << 2;
+/// The contents of the file are kept elsewhere (see [`Meta::online`]).
+const FLAG_ONLINE: u8 = 1 << 3;
 const CONTENT_SHIFT: u8 = 4;
 const CONTENT_BITS: u8 = 0b111;
 const CONTENT_MASK: u8 = CONTENT_BITS << CONTENT_SHIFT;
@@ -84,6 +86,14 @@ pub struct ContentCounts {
     pub unread: usize,
     /// Pictures without any text in them: nothing wrong with those.
     pub wordless: usize,
+    /// Files whose contents are kept online and have not been read as
+    /// text: they are in none of the counts above.
+    pub online_unread: usize,
+    /// Scans and pictures whose contents are kept online, waiting for
+    /// text recognition: in none of the counts above either.
+    pub online_scans: usize,
+    /// All files whose contents are kept online, read or not.
+    pub online: usize,
 }
 
 /// File metadata supplied by the scanner.
@@ -95,6 +105,12 @@ pub struct Meta {
     pub mtime: i64,
     /// How the content should be extracted, or `None` if it is not indexed.
     pub kind: Option<ContentKind>,
+    /// The contents are not on this computer: cloud storage keeps them
+    /// online, and reading the file would fetch them. Such a file is not
+    /// read like the others (see [`crate::cloud`]); what was read of it
+    /// before stays in the content index for as long as the file is the
+    /// same.
+    pub online: bool,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -179,6 +195,8 @@ pub struct EntryInfo {
     pub category: Category,
     pub content: ContentState,
     pub kind: Option<ContentKind>,
+    /// The contents are kept online: opening the file fetches them.
+    pub online: bool,
 }
 
 impl EntryInfo {
@@ -366,6 +384,12 @@ impl FileTable {
         ContentKind::from_u8(self.kinds[idx as usize])
     }
 
+    /// Are the contents of the file kept online (see [`Meta::online`])?
+    #[inline]
+    pub fn is_online(&self, idx: u32) -> bool {
+        self.flags[idx as usize] & FLAG_ONLINE != 0
+    }
+
     #[inline]
     pub fn content_state(&self, idx: u32) -> ContentState {
         ContentState::from_bits(self.flags[idx as usize] >> CONTENT_SHIFT)
@@ -411,6 +435,7 @@ impl FileTable {
             category: self.category(idx),
             content: self.content_state(idx),
             kind: self.kind(idx),
+            online: self.is_online(idx),
         }
     }
 
@@ -431,7 +456,8 @@ impl FileTable {
     }
 
     /// Entries whose text is waiting to be extracted. Pictures are not
-    /// among them: see [`Self::awaiting_recognition`].
+    /// among them: see [`Self::awaiting_recognition`]. Neither are files
+    /// whose contents are kept online: see [`Self::awaiting_fetch`].
     pub fn pending_content(&self) -> Vec<u32> {
         let want = (ContentState::Pending as u8) << CONTENT_SHIFT;
         let picture = ContentKind::Image as u8;
@@ -440,14 +466,15 @@ impl FileTable {
             .zip(&self.kinds)
             .enumerate()
             .filter(|(_, (f, kind))| {
-                **f & (CONTENT_MASK | FLAG_DELETED) == want && **kind != picture
+                **f & (CONTENT_MASK | FLAG_DELETED | FLAG_ONLINE) == want && **kind != picture
             })
             .map(|(i, _)| i as u32)
             .collect()
     }
 
     /// Entries that text recognition has yet to read: scans, and pictures
-    /// that are new or changed.
+    /// that are new or changed. Only those whose contents are on this
+    /// computer.
     pub fn awaiting_recognition(&self) -> Vec<u32> {
         let pending = (ContentState::Pending as u8) << CONTENT_SHIFT;
         let scanned = (ContentState::Scanned as u8) << CONTENT_SHIFT;
@@ -457,8 +484,32 @@ impl FileTable {
             .zip(&self.kinds)
             .enumerate()
             .filter(|(_, (f, kind))| {
-                let state = **f & (CONTENT_MASK | FLAG_DELETED);
+                let state = **f & (CONTENT_MASK | FLAG_DELETED | FLAG_ONLINE);
                 state == scanned || (state == pending && **kind == picture)
+            })
+            .map(|(i, _)| i as u32)
+            .collect()
+    }
+
+    /// Entries whose contents are kept online and have yet to be read:
+    /// they have to be fetched for it. With `scans`, those that text
+    /// recognition has to read are among them — scans, of which the text
+    /// they have of their own is read already, and pictures.
+    pub fn awaiting_fetch(&self, scans: bool) -> Vec<u32> {
+        let pending = FLAG_ONLINE | (ContentState::Pending as u8) << CONTENT_SHIFT;
+        let scanned = FLAG_ONLINE | (ContentState::Scanned as u8) << CONTENT_SHIFT;
+        let picture = ContentKind::Image as u8;
+        self.flags
+            .iter()
+            .zip(&self.kinds)
+            .enumerate()
+            .filter(|(_, (f, kind))| {
+                let state = **f & (CONTENT_MASK | FLAG_DELETED | FLAG_ONLINE);
+                if state == pending {
+                    scans || **kind != picture
+                } else {
+                    scans && state == scanned
+                }
             })
             .map(|(i, _)| i as u32)
             .collect()
@@ -473,7 +524,11 @@ impl FileTable {
                 continue;
             }
             let is_picture = *kind == picture;
+            let online = f & FLAG_ONLINE != 0;
+            counts.online += usize::from(online);
             match ContentState::from_bits(f >> CONTENT_SHIFT) {
+                ContentState::Pending if online && !is_picture => counts.online_unread += 1,
+                ContentState::Pending | ContentState::Scanned if online => counts.online_scans += 1,
                 ContentState::Pending if is_picture => counts.unread += 1,
                 ContentState::Pending => counts.pending += 1,
                 ContentState::Indexed => counts.indexed += 1,
@@ -694,8 +749,9 @@ impl FileTable {
             } else {
                 meta.kind.map_or(0, |k| k as u8)
             };
+            let online = meta.online && !meta.is_dir;
             let changed = self.sizes[i] != meta.size || self.mtimes[i] != meta.mtime;
-            if !changed && old_kind == new_kind {
+            if !changed && old_kind == new_kind && self.is_online(idx) == online {
                 return Upsert {
                     index: idx,
                     change: Change::Unchanged,
@@ -705,6 +761,11 @@ impl FileTable {
             self.sizes[i] = meta.size;
             self.mtimes[i] = meta.mtime;
             self.kinds[i] = new_kind;
+            // Where the contents are kept says nothing about what they
+            // are: a file that was read stays read when its contents go
+            // online, and one that waits goes on waiting, in the other
+            // line.
+            self.set_online_bit(idx, online);
             let new_state = if new_kind != 0 {
                 if changed || old_state == ContentState::None {
                     ContentState::Pending
@@ -745,6 +806,9 @@ impl FileTable {
         }
         if meta.kind.is_some() && !meta.is_dir {
             flags |= (ContentState::Pending as u8) << CONTENT_SHIFT;
+        }
+        if meta.online && !meta.is_dir {
+            flags |= FLAG_ONLINE;
         }
         self.ids.push(self.next_id);
         self.next_id += 1;
@@ -802,6 +866,20 @@ impl FileTable {
     fn set_state_bits(&mut self, idx: u32, state: ContentState) {
         let f = &mut self.flags[idx as usize];
         *f = (*f & !CONTENT_MASK) | ((state as u8) << CONTENT_SHIFT);
+    }
+
+    fn set_online_bit(&mut self, idx: u32, online: bool) {
+        let f = &mut self.flags[idx as usize];
+        *f = (*f & !FLAG_ONLINE) | if online { FLAG_ONLINE } else { 0 };
+    }
+
+    /// Note where the contents of a live file are kept, when that is
+    /// learnt outside of a listing.
+    pub fn set_online(&mut self, idx: u32, online: bool) {
+        if !self.is_dir(idx) && self.is_online(idx) != online {
+            self.set_online_bit(idx, online);
+            self.touch();
+        }
     }
 
     /// Set the content state of a live entry.
@@ -1443,12 +1521,14 @@ mod tests {
             size,
             mtime,
             kind: None,
+            online: false,
         }
     }
 
     fn text(size: u64, mtime: i64) -> Meta {
         Meta {
             kind: Some(ContentKind::Text),
+            online: false,
             ..file(size, mtime)
         }
     }
@@ -1458,6 +1538,7 @@ mod tests {
         size: 0,
         mtime: 0,
         kind: None,
+        online: false,
     };
 
     fn sep(s: &str) -> String {
@@ -1665,6 +1746,7 @@ mod tests {
     fn of_kind(kind: ContentKind, size: u64, mtime: i64) -> Meta {
         Meta {
             kind: Some(kind),
+            online: false,
             ..file(size, mtime)
         }
     }
@@ -1710,6 +1792,9 @@ mod tests {
             failed: 1,
             unread: 2,
             wordless: 1,
+            online_unread: 0,
+            online_scans: 0,
+            online: 0,
         };
         assert_eq!(t.content_counts(), counts);
 
@@ -1758,6 +1843,162 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    fn online(kind: ContentKind, size: u64, mtime: i64) -> Meta {
+        Meta {
+            online: true,
+            ..of_kind(kind, size, mtime)
+        }
+    }
+
+    #[test]
+    fn files_kept_online_wait_in_a_line_of_their_own() {
+        let mut t = FileTable::new();
+        let root = t.ensure_root(&sep("/data"));
+        let here = put(&mut t, root, "here.pdf", of_kind(ContentKind::Pdf, 10, 1)).index;
+        let away = put(&mut t, root, "away.pdf", online(ContentKind::Pdf, 10, 1)).index;
+        let photo = put(&mut t, root, "photo.png", online(ContentKind::Image, 10, 1)).index;
+        // A kind that nobody reads is no work, wherever it is kept.
+        let film = put(
+            &mut t,
+            root,
+            "film.mkv",
+            Meta {
+                online: true,
+                ..file(10, 1)
+            },
+        )
+        .index;
+        assert!(t.is_online(away) && t.info(away).online);
+        assert!(!t.is_online(here) && !t.info(here).online);
+
+        // Neither the first lane nor text recognition gets to see them.
+        assert_eq!(t.pending_content(), [here]);
+        assert!(t.awaiting_recognition().is_empty());
+        assert_eq!(t.awaiting_fetch(false), [away]);
+        assert_eq!(t.awaiting_fetch(true), [away, photo]);
+        assert_eq!(
+            t.content_counts(),
+            ContentCounts {
+                pending: 1,
+                online_unread: 1,
+                online_scans: 1,
+                online: 3,
+                ..Default::default()
+            }
+        );
+
+        // Read, with pages left for text recognition: fetched once more
+        // when there is somebody to read them.
+        t.set_content_state(away, ContentState::Scanned);
+        assert_eq!(t.content_counts().online_unread, 0);
+        assert_eq!(t.content_counts().online_scans, 2);
+        assert!(t.awaiting_fetch(false).is_empty());
+        assert_eq!(t.awaiting_fetch(true), [away, photo]);
+        assert!(t.awaiting_recognition().is_empty());
+        t.set_content_state(away, ContentState::Indexed);
+        t.set_content_state(photo, ContentState::Failed);
+        assert!(t.awaiting_fetch(true).is_empty());
+        let read = ContentCounts {
+            pending: 1,
+            indexed: 1,
+            wordless: 1,
+            online: 3,
+            ..Default::default()
+        };
+        assert_eq!(t.content_counts(), read);
+        assert_eq!(t.content_state(film), ContentState::None);
+
+        // The flag is kept with the table.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("files.bin");
+        t.save(&path).unwrap();
+        let loaded = FileTable::load(&path).unwrap();
+        assert!(loaded.is_online(away) && !loaded.is_online(here));
+        assert_eq!(loaded.content_counts(), read);
+    }
+
+    #[test]
+    fn what_was_read_stays_when_the_contents_go_online() {
+        let mut t = FileTable::new();
+        let root = t.ensure_root(&sep("/data"));
+        let mut removed = Vec::new();
+        let read = put(&mut t, root, "read.pdf", of_kind(ContentKind::Pdf, 10, 1)).index;
+        let waiting = put(
+            &mut t,
+            root,
+            "waiting.pdf",
+            of_kind(ContentKind::Pdf, 10, 1),
+        )
+        .index;
+        t.set_content_state(read, ContentState::Indexed);
+
+        // The space was given back to the cloud: the same file, and what
+        // the index holds of it is as true as before.
+        let up = t.upsert(
+            root,
+            "read.pdf",
+            online(ContentKind::Pdf, 10, 1),
+            &mut removed,
+        );
+        assert_eq!(up.change, Change::Unchanged);
+        assert!(t.is_online(read));
+        assert_eq!(t.content_state(read), ContentState::Indexed);
+        // One that was not read yet changes lines.
+        t.upsert(
+            root,
+            "waiting.pdf",
+            online(ContentKind::Pdf, 10, 1),
+            &mut removed,
+        );
+        assert!(t.pending_content().is_empty());
+        assert_eq!(t.awaiting_fetch(false), [waiting]);
+        assert!(removed.is_empty());
+
+        // Fetched by somebody: an ordinary file again, to be read as one.
+        t.upsert(
+            root,
+            "waiting.pdf",
+            of_kind(ContentKind::Pdf, 10, 1),
+            &mut removed,
+        );
+        assert_eq!(t.pending_content(), [waiting]);
+        assert!(t.awaiting_fetch(true).is_empty());
+
+        // Changed elsewhere while it is kept online: what was read is out
+        // of date.
+        let up = t.upsert(
+            root,
+            "read.pdf",
+            online(ContentKind::Pdf, 12, 2),
+            &mut removed,
+        );
+        assert_eq!(up.change, Change::Modified);
+        assert_eq!(t.content_state(read), ContentState::Pending);
+        assert_eq!(t.awaiting_fetch(false), [read]);
+
+        // Learnt outside of a listing.
+        t.set_online(read, false);
+        assert_eq!(t.pending_content(), [read, waiting]);
+        let generation = t.generation();
+        t.set_online(read, false);
+        assert_eq!(t.generation(), generation);
+
+        // A file whose contents are no longer read loses what was read,
+        // online or not.
+        t.set_content_state(waiting, ContentState::Indexed);
+        t.upsert(
+            root,
+            "waiting.pdf",
+            Meta {
+                online: true,
+                ..file(10, 1)
+            },
+            &mut removed,
+        );
+        assert_eq!(removed, [t.id(waiting)]);
+        assert_eq!(t.content_state(waiting), ContentState::None);
     }
 
     #[test]
@@ -1855,12 +2096,14 @@ mod tests {
             size,
             mtime: 1,
             kind: Some(ContentKind::Text),
+            online: false,
         };
         let dir = Meta {
             is_dir: true,
             size: 0,
             mtime: 1,
             kind: None,
+            online: false,
         };
         t.upsert(root, "keep.txt", file(1), &mut dropped);
         t.upsert(root, "gone.txt", file(2), &mut dropped);
@@ -1911,12 +2154,14 @@ mod tests {
             size: 0,
             mtime: 1,
             kind: None,
+            online: false,
         };
         let file = Meta {
             is_dir: false,
             size: 1,
             mtime: 1,
             kind: None,
+            online: false,
         };
         let a = t.upsert(root, "a", dir, &mut dropped).index;
         let a_dir = t.dir_of_entry(a).unwrap();

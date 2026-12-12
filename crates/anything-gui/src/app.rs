@@ -1522,13 +1522,23 @@ impl AnythingApp {
                 let total = status.content_pending + status.content_indexed + status.content_failed;
                 if let Some(root) = &status.scanning {
                     ui.spinner();
-                    ui.label(small(
+                    let what = if status.scanning_cloud {
+                        "Listing cloud folders in"
+                    } else {
+                        "Scanning"
+                    };
+                    let label = ui.label(small(
                         &format!(
-                            "Scanning {root}  ·  {} entries",
+                            "{what} {root}  ·  {} entries",
                             format_count(status.scanned_entries)
                         ),
                         palette.dim,
                     ));
+                    if status.scanning_cloud {
+                        label.on_hover_text(
+                            "Everything on this computer is listed already. A cloud drive                              that is mounted answers one folder at a time, over the network,                              so listing it takes as long as the drive takes; its files join                              the results as they are listed.",
+                        );
+                    }
                 } else if status.content_pending > 0 {
                     let done = total - status.content_pending;
                     ui.add(
@@ -1573,6 +1583,28 @@ impl AnythingApp {
                         "Text recognition reads scanned documents and pictures in the \
                          background, the newest first. Everything else can be searched \
                          meanwhile, and scans join the results as they are read.",
+                    );
+                } else if status.online.reading {
+                    // What is on the computer is done; what is kept online
+                    // is fetched on the side.
+                    ui.spinner();
+                    let mut text = String::from("Reading files kept online");
+                    if let Some(file) = &status.online.current {
+                        let mut name: String = file.chars().take(36).collect();
+                        if name.len() < file.len() {
+                            name.push('…');
+                        }
+                        text.push_str(&format!("  ·  {name}"));
+                    }
+                    let to_go = (status.online.unread + status.online.scans)
+                        .saturating_sub(status.online.too_large);
+                    if to_go > 0 {
+                        text.push_str(&format!("  ·  {} to go", format_count(to_go as u64)));
+                    }
+                    ui.label(small(&text, palette.dim)).on_hover_text(
+                        "Files that cloud storage keeps online are fetched one at a time, \
+                         read, and given back, the newest first. They take up no space on \
+                         this computer afterwards, and join the results as they are read.",
                     );
                 } else {
                     match status.watch {
@@ -1646,7 +1678,43 @@ impl AnythingApp {
                             ocr::how_to_get_one()
                         ));
                     if label.clicked() {
-                        self.settings.open_scans(&self.engine, &self.desktop);
+                        self.settings.open_indexing(&self.engine, &self.desktop);
+                    }
+                }
+                if let Some(problem) = &status.online.problem {
+                    let label = ui
+                        .add(
+                            egui::Label::new(small("Online files not fetched", palette.warning))
+                                .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text(format!(
+                            "{problem}\n\nPress F5 to try again. Click for the settings."
+                        ));
+                    if label.clicked() {
+                        self.settings.open_indexing(&self.engine, &self.desktop);
+                    }
+                } else if !status.online.enabled && status.online.unread + status.online.scans > 0 {
+                    let label = ui
+                        .add(
+                            egui::Label::new(small(
+                                &format!(
+                                    "{} online, by name only",
+                                    format_count(
+                                        (status.online.unread + status.online.scans) as u64
+                                    )
+                                ),
+                                palette.faint,
+                            ))
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text(
+                            "Files that cloud storage keeps online are found by name, not by \
+                             what is in them.\n\nAnything can read their contents without \
+                             keeping them on this computer: one at a time is fetched, read, \
+                             and given back to the cloud. Click for the settings.",
+                        );
+                    if label.clicked() {
+                        self.settings.open_indexing(&self.engine, &self.desktop);
                     }
                 }
                 if !status.missing_roots.is_empty() {
@@ -1854,11 +1922,12 @@ impl AnythingApp {
             ui.add_space(4.0);
             let mut hints: Vec<&str> = Vec::new();
             if self.status.busy {
-                let only_scans = self.status.scanning.is_none()
-                    && self.status.content_pending == 0
-                    && self.status.ocr.reading;
-                hints.push(if only_scans {
+                let on_the_side =
+                    self.status.scanning.is_none() && self.status.content_pending == 0;
+                hints.push(if on_the_side && self.status.ocr.reading {
                     "Scanned documents are still being read — more may appear."
+                } else if on_the_side && self.status.online.reading {
+                    "Files that are kept online are still being read — more may appear."
                 } else {
                     "Indexing is still in progress — more files will appear."
                 });

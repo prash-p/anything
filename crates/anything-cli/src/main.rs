@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anstyle::{AnsiColor, Style};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
-use anything_core::config::{Config, DataPaths};
+use anything_core::config::{path_is_within, Config, DataPaths};
 use anything_core::engine::{Engine, EngineOptions, FileTables, Recognition, Status};
 use anything_core::extract::{extract_document, ExtractError, ExtractOptions};
 use anything_core::filetypes::{content_kind_for_name, is_ocr_image_name, ContentKind};
@@ -74,6 +74,13 @@ enum Command {
         #[command(subcommand)]
         action: Option<ExcludeAction>,
     },
+    /// Show what is done about files that cloud storage keeps online, or
+    /// have their contents read: each is fetched once, read, and given
+    /// back to the cloud
+    Cloud {
+        #[command(subcommand)]
+        action: Option<CloudAction>,
+    },
     /// Keep the index up to date until interrupted (Ctrl-C)
     Watch,
     /// Print the text Anything extracts from a file
@@ -96,6 +103,23 @@ enum RootsAction {
     Add { path: String },
     /// Remove a folder and everything indexed under it
     Remove { path: String },
+}
+
+#[derive(Subcommand)]
+enum CloudAction {
+    /// Read the contents of files that are kept online (OneDrive, Google
+    /// Drive, iCloud Drive, Dropbox…), now and from now on: one file at a
+    /// time is fetched, read, and given back, so that it takes up no
+    /// space on this computer afterwards. This uses the internet
+    /// connection.
+    On {
+        /// Leave files larger than this online (they are still found by
+        /// name)
+        #[arg(long, value_name = "MB")]
+        max_size: Option<u64>,
+    },
+    /// Fetch nothing any more. What was read stays searchable.
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -263,6 +287,7 @@ fn main() -> ExitCode {
         Command::Status => cmd_status(paths),
         Command::Roots { action } => cmd_roots(paths, action),
         Command::Exclude { action } => cmd_exclude(paths, action),
+        Command::Cloud { action } => cmd_cloud(paths, action),
         Command::Watch => cmd_watch(paths),
         Command::Extract {
             file,
@@ -304,6 +329,7 @@ fn open_with(
         // Read when this is run by an administrator; a command never asks
         // to become one.
         file_tables: FileTables::System { helper: None },
+        online_files: anything_core::engine::OnlineFiles::System,
     })
     .map_err(|e| format!("cannot open the index: {e}"))
 }
@@ -319,7 +345,12 @@ fn progress_line(status: &Status) -> String {
     let mut parts = Vec::new();
     if let Some(root) = &status.scanning {
         parts.push(format!(
-            "scanning {root} ({} entries)",
+            "{} {root} ({} entries)",
+            if status.scanning_cloud {
+                "listing cloud folders in"
+            } else {
+                "scanning"
+            },
             format_count(status.scanned_entries)
         ));
     }
@@ -349,10 +380,87 @@ fn progress_line(status: &Status) -> String {
         }
         parts.push(text);
     }
+    if status.online.reading {
+        let mut text = format!(
+            "fetching files kept online, {} to go",
+            format_count(online_to_go(status) as u64)
+        );
+        if let Some(name) = &status.online.current {
+            text.push_str(&format!(" · {name}"));
+        }
+        parts.push(text);
+    }
     if parts.is_empty() {
         parts.push(format!("{} entries", format_count(status.entries as u64)));
     }
     parts.join(" · ")
+}
+
+/// Files kept online that are going to be fetched.
+fn online_to_go(status: &Status) -> usize {
+    let online = &status.online;
+    let scans = if status.ocr.enabled && status.ocr.reader.is_some() {
+        online.scans
+    } else {
+        0
+    };
+    (online.unread + scans).saturating_sub(online.too_large)
+}
+
+/// What became of the files that are kept online, and what is left.
+fn print_online_summary(status: &Status, config: &Config) {
+    let online = &status.online;
+    if online.files_read > 0 {
+        println!(
+            "{} files that are kept online were fetched ({}){}",
+            format_count(online.files_read),
+            format_size(online.bytes_read),
+            // A mount has nothing to be given back to.
+            if cfg!(target_os = "linux") {
+                " and read"
+            } else {
+                ", read, and given back"
+            }
+        );
+    }
+    if let Some(problem) = &online.problem {
+        println!("warning: {problem}");
+    }
+    let unread = online.unread + online.scans;
+    if unread == 0 {
+        return;
+    }
+    let files = format!("{} files that are kept online", format_count(unread as u64));
+    if !config.index_contents {
+        // Nothing is read: nothing to say about these in particular.
+    } else if !online.enabled {
+        println!("{files} are found by name only; `anything-cli cloud on` has their contents read");
+    } else {
+        if online.too_large > 0 {
+            println!(
+                "{} files that are kept online are larger than {} MB and found by name only \
+                 (see `anything-cli cloud on --max-size`)",
+                format_count(online.too_large as u64),
+                config.cloud_max_file_size_mb
+            );
+        }
+        let rest = unread - online.too_large.min(unread);
+        let to_go = online_to_go(status).min(rest);
+        if rest > to_go {
+            println!(
+                "{} scanned documents and pictures that are kept online wait for text \
+                 recognition",
+                format_count((rest - to_go) as u64)
+            );
+        }
+        if to_go > 0 {
+            println!(
+                "{} files that are kept online are still to be read; run `anything-cli \
+                 index` to go on",
+                format_count(to_go as u64)
+            );
+        }
+    }
 }
 
 /// Show progress until the engine is idle or `stop` is set.
@@ -388,7 +496,7 @@ fn follow_progress(engine: &Engine, stop: &AtomicBool) {
 }
 
 /// `ocr_skipped`: text recognition was left out of this run on request.
-fn print_summary(status: &Status, ocr_skipped: bool) {
+fn print_summary(status: &Status, config: &Config, ocr_skipped: bool) {
     println!(
         "{} files and folders indexed; contents of {} files searchable",
         format_count(status.entries as u64),
@@ -428,6 +536,7 @@ fn print_summary(status: &Status, ocr_skipped: bool) {
             println!("{waiting} wait for text recognition; run `anything-cli index` to read them");
         }
     }
+    print_online_summary(status, config);
     match &status.file_table {
         FileTableUse::Off => {}
         FileTableUse::Used => println!("the list of files came from the file table of the drive"),
@@ -500,7 +609,7 @@ fn cmd_index(
     if was_interrupted {
         println!("interrupted; progress so far is saved");
     }
-    print_summary(&status, no_ocr);
+    print_summary(&status, &engine.config(), no_ocr);
     println!("done in {:.1} s", started.elapsed().as_secs_f64());
     Ok(if was_interrupted {
         ExitCode::from(130)
@@ -527,7 +636,7 @@ fn cmd_watch(paths: DataPaths) -> CmdResult {
         std::thread::sleep(Duration::from_millis(200));
     }
     engine.shutdown();
-    print_summary(&engine.status(), false);
+    print_summary(&engine.status(), &engine.config(), false);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -586,11 +695,138 @@ fn cmd_status(paths: DataPaths) -> CmdResult {
             ),
         }
     }
+    if status.online.files > 0 || config.cloud_read {
+        println!("Online files:   {}", online_line(&status, &config));
+    }
     println!("Index size:     {}", format_size(status.index_bytes));
     if let Some(error) = &status.index_error {
         println!("Index problem:  cannot be written at the moment ({error})");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// One line on the files that cloud storage keeps online.
+fn online_line(status: &Status, config: &Config) -> String {
+    let online = &status.online;
+    let unread = online.unread + online.scans;
+    let mut line = if online.files == 0 {
+        "none in the indexed folders".to_string()
+    } else {
+        format!(
+            "{} files, contents of {} not read",
+            format_count(online.files as u64),
+            format_count(unread as u64)
+        )
+    };
+    if online.files == 0 && !config.cloud_read {
+        // Nothing to be done about nothing.
+    } else if !config.index_contents {
+        line.push_str(" (contents are not indexed)");
+    } else if !config.cloud_read {
+        line.push_str(" (found by name only; `anything-cli cloud on` has them read)");
+    } else {
+        line.push_str(&format!(
+            "; fetched to be read, up to {} MB each",
+            config.cloud_max_file_size_mb
+        ));
+        if online.too_large > 0 {
+            line.push_str(&format!(
+                " ({} are larger)",
+                format_count(online.too_large as u64)
+            ));
+        }
+    }
+    line
+}
+
+// ---------------------------------------------------------------------------
+// cloud
+// ---------------------------------------------------------------------------
+
+fn cmd_cloud(paths: DataPaths, action: Option<CloudAction>) -> CmdResult {
+    let Some(action) = action else {
+        let engine = open(paths, true, false)?;
+        let status = engine.status();
+        let config = engine.config();
+        println!(
+            "Reading files that are kept online: {}",
+            if config.cloud_read { "on" } else { "off" }
+        );
+        println!("Files kept online: {}", online_line(&status, &config));
+        let folders = anything_core::cloudfolders::folders();
+        if !folders.is_empty() {
+            println!("\nCloud storage on this computer:");
+        }
+        for folder in &folders {
+            let path = folder.path.display().to_string();
+            let indexed = config.roots.iter().any(|root| path_is_within(&path, root));
+            println!(
+                "  {}: {path}{}",
+                folder.name,
+                if indexed {
+                    ""
+                } else {
+                    "  (not indexed; `anything-cli index <folder>` adds it)"
+                }
+            );
+        }
+        if !config.cloud_read {
+            println!(
+                "\nFiles that cloud storage keeps online are found by their names, sizes and \
+                 dates,\nwhich are on this computer. With `anything-cli cloud on` their \
+                 contents are\nread as well: one file at a time is fetched, read, and given \
+                 back to the\ncloud, so that it takes up no space here afterwards. What was \
+                 read stays\nsearchable for as long as the file does not change."
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+    let engine = open(paths, false, false)?;
+    if engine.is_read_only() {
+        return Err(OWNED_ELSEWHERE.into());
+    }
+    let mut config = engine.config();
+    match action {
+        CloudAction::On { max_size } => {
+            if let Some(megabytes) = max_size {
+                if megabytes == 0 {
+                    return Err("--max-size: at least 1 (MB)".into());
+                }
+                config.cloud_max_file_size_mb = megabytes;
+            }
+            config.cloud_read = true;
+            if !config.index_contents {
+                eprintln!(
+                    "note: contents are not indexed (the index was made with --names-only), \
+                     so nothing is fetched"
+                );
+            }
+        }
+        CloudAction::Off => config.cloud_read = false,
+    }
+    let reads = config.cloud_read;
+    engine.set_config(config).map_err(|e| e.to_string())?;
+    if reads {
+        eprintln!(
+            "reading files that are kept online, up to {} MB each",
+            engine.config().cloud_max_file_size_mb
+        );
+    } else {
+        eprintln!("files that are kept online are not fetched any more");
+    }
+    let interrupted = install_interrupt_flag();
+    follow_progress(&engine, &interrupted);
+    let was_interrupted = interrupted.load(Ordering::Relaxed);
+    engine.shutdown();
+    if was_interrupted {
+        println!("interrupted; progress so far is saved");
+    }
+    print_summary(&engine.status(), &engine.config(), false);
+    Ok(if was_interrupted {
+        ExitCode::from(130)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 fn cmd_roots(paths: DataPaths, action: Option<RootsAction>) -> CmdResult {
@@ -620,7 +856,7 @@ fn cmd_roots(paths: DataPaths, action: Option<RootsAction>) -> CmdResult {
             }
             follow_progress(&engine, &interrupted);
             engine.shutdown();
-            print_summary(&engine.status(), false);
+            print_summary(&engine.status(), &engine.config(), false);
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -663,7 +899,7 @@ fn cmd_exclude(paths: DataPaths, action: Option<ExcludeAction>) -> CmdResult {
     }
     follow_progress(&engine, &interrupted);
     engine.shutdown();
-    print_summary(&engine.status(), false);
+    print_summary(&engine.status(), &engine.config(), false);
     match failed {
         Some(message) => Err(message),
         None => Ok(ExitCode::SUCCESS),
@@ -877,6 +1113,7 @@ fn cmd_search(paths: DataPaths, args: SearchArgs) -> CmdResult {
                     "path": path,
                     "name": info.name,
                     "folder": info.is_dir,
+                    "online": info.online,
                     "size": info.size,
                     "modified": modified_text(&info),
                     "score": hit.score,

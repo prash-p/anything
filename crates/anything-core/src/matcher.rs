@@ -827,6 +827,7 @@ mod tests {
                         size: *size,
                         mtime: NOW_NS - age_days * DAY_NS,
                         kind: Some(ContentKind::Text),
+                        online: false,
                     }
                 } else {
                     Meta {
@@ -834,6 +835,7 @@ mod tests {
                         size: 0,
                         mtime: 0,
                         kind: None,
+                        online: false,
                     }
                 };
                 let up = t.upsert(dir, part, meta, &mut dropped);
@@ -1307,6 +1309,7 @@ mod tests {
                     size: i as u64,
                     mtime: 0,
                     kind: None,
+                    online: false,
                 },
                 &mut dropped,
             );

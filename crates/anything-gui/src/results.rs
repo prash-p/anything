@@ -542,6 +542,15 @@ impl ResultsView {
                             egui::vec2(ICON, ICON),
                         );
                         icons::paint_category(ui.painter(), icon_rect, info.info.category);
+                        if info.info.online {
+                            // Its contents are kept online.
+                            icons::paint_online_badge(
+                                ui.painter(),
+                                icon_rect,
+                                palette.online,
+                                ui.visuals().panel_fill,
+                            );
+                        }
                         let text_left = icon_rect.right() + 7.0;
                         let marks = if hit.name_match() {
                             highlight_name(

@@ -3,6 +3,7 @@
 use std::sync::mpsc;
 use std::sync::Arc;
 
+use anything_core::cloudfolders::{self, CloudFolder};
 use anything_core::config::{normalize_excluded_folder, normalize_root, path_is_within, Config};
 use anything_core::engine::{Engine, Status};
 use anything_core::ntfs::FileTableUse;
@@ -135,6 +136,9 @@ pub struct SettingsDialog {
     recognizer: Option<Option<Recognizer>>,
     /// A page that the user asked to see in the browser.
     link: Option<String>,
+    /// The folders of cloud storage on this computer; looked for when
+    /// the dialog opens.
+    cloud_folders: Vec<CloudFolder>,
     /// How many files the record of what was opened holds; counted when
     /// the General page is first shown.
     used: Option<usize>,
@@ -160,6 +164,7 @@ impl SettingsDialog {
             recording: false,
             recording_hint: None,
             recognizer: None,
+            cloud_folders: Vec::new(),
             link: None,
             used: None,
             forget_searches: false,
@@ -209,11 +214,13 @@ impl SettingsDialog {
         self.recording = false;
         self.recording_hint = None;
         self.recognizer = None;
+        self.cloud_folders = cloudfolders::folders();
         self.used = None;
     }
 
-    /// Open on the settings for scanned documents.
-    pub fn open_scans(&mut self, engine: &Engine, desktop: &Desktop) {
+    /// Open on the settings for what is indexed and how: scanned
+    /// documents, files that are kept online.
+    pub fn open_indexing(&mut self, engine: &Engine, desktop: &Desktop) {
         self.open(engine, desktop);
         self.page = Page::Indexing;
     }
@@ -381,6 +388,8 @@ impl SettingsDialog {
                         Page::Indexing => {
                             ui.add_enabled_ui(!read_only, |ui| {
                                 self.options_section(ui, status, palette);
+                                ui.add_space(12.0);
+                                self.online_section(ui, status, palette);
                                 ui.add_space(12.0);
                                 self.scans_section(ui, status, palette);
                                 ui.add_space(12.0);
@@ -690,6 +699,47 @@ impl SettingsDialog {
                 self.add_root(&path);
             }
         });
+        self.cloud_folders_offer(ui, palette);
+    }
+
+    /// Cloud storage that none of the indexed folders reaches: on a Mac
+    /// it is inside the Library, which is hidden.
+    fn cloud_folders_offer(&mut self, ui: &mut Ui, palette: &Palette) {
+        let offered: Vec<CloudFolder> = self
+            .cloud_folders
+            .iter()
+            .filter(|folder| {
+                folder
+                    .path
+                    .to_str()
+                    .is_some_and(|path| !reaches(&self.draft, path))
+            })
+            .cloned()
+            .collect();
+        if offered.is_empty() {
+            return;
+        }
+        ui.add_space(4.0);
+        let mut add = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(small_note("Cloud storage on this computer:", palette.dim));
+            for folder in &offered {
+                let path = folder.path.display().to_string();
+                if ui
+                    .small_button(format!("Add {}", folder.name))
+                    .on_hover_text(format!(
+                        "{path}\n\nFiles that are kept online are found by name; \
+                         Indexing has a setting for reading their contents as well."
+                    ))
+                    .clicked()
+                {
+                    add = Some(path);
+                }
+            }
+        });
+        if let Some(path) = add {
+            self.add_root(&path);
+        }
     }
 
     /// The folders that are left out of the index, one by one.
@@ -850,6 +900,96 @@ impl SettingsDialog {
 
 impl SettingsDialog {
     /// Text recognition for scanned documents and pictures.
+    /// Files that cloud storage keeps online.
+    fn online_section(&mut self, ui: &mut Ui, status: &Status, palette: &Palette) {
+        section_title(ui, "Files kept online");
+        let contents = self.draft.index_contents;
+        ui.add_enabled_ui(contents, |ui| {
+            ui.checkbox(
+                &mut self.draft.cloud_read,
+                "Read the contents of files that cloud storage keeps online",
+            )
+            .on_hover_text(
+                "OneDrive, Google Drive, iCloud Drive, Dropbox and others can keep \
+                 files online to save space on this computer. Such files are always \
+                 found by name.\n\n\
+                 With this, their contents are searchable too: one file at a time is \
+                 fetched, read, and given back to the cloud, so that it takes up no \
+                 space here afterwards. What was read stays in the index for as long \
+                 as the file does not change. This happens in the background, the \
+                 newest files first, and uses the internet connection.",
+            );
+        });
+        let reads = contents && self.draft.cloud_read;
+        ui.add_enabled_ui(reads, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Leave files online that are larger than");
+                ui.add(
+                    egui::DragValue::new(&mut self.draft.cloud_max_file_size_mb)
+                        .range(1..=4096)
+                        .suffix(" MB"),
+                )
+                .on_hover_text("Larger files are found by name only.");
+            });
+        });
+        let online = &status.online;
+        let unread = online.unread + online.scans;
+        if online.files == 0 {
+            ui.label(small_note(
+                "No file in the indexed folders is kept online at the moment.",
+                palette.faint,
+            ));
+            return;
+        }
+        let mut line = format!("{} files kept online", format_count(online.files as u64));
+        if !reads {
+            if unread > 0 {
+                line.push_str(&format!(
+                    "  \u{B7}  {} found by name only",
+                    format_count(unread as u64)
+                ));
+            }
+        } else {
+            if unread > 0 {
+                line.push_str(&format!(
+                    "  \u{B7}  {} not read yet",
+                    format_count(unread as u64)
+                ));
+            }
+            if online.too_large > 0 {
+                line.push_str(&format!(
+                    "  \u{B7}  {} larger than the limit",
+                    format_count(online.too_large as u64)
+                ));
+            }
+            if online.files_read > 0 {
+                line.push_str(&format!(
+                    "  \u{B7}  {} fetched since Anything started ({})",
+                    format_count(online.files_read),
+                    format_size(online.bytes_read)
+                ));
+            }
+        }
+        ui.label(small_note(&line, palette.dim));
+        if reads && online.scans > 0 && status.ocr.reader.is_none() {
+            ui.label(small_note(
+                &format!(
+                    "{} of them are scans and pictures, which stay online until text \
+                     recognition can read them.",
+                    format_count(online.scans as u64)
+                ),
+                palette.faint,
+            ));
+        }
+        if let Some(problem) = &online.problem {
+            ui.label(small_note(problem, palette.warning));
+            ui.label(small_note(
+                "Save or press F5 in the main window to try again.",
+                palette.faint,
+            ));
+        }
+    }
+
     fn scans_section(&mut self, ui: &mut Ui, status: &Status, palette: &Palette) {
         section_title(ui, "Scanned documents and pictures");
         let contents = self.draft.index_contents;
@@ -1012,6 +1152,20 @@ impl SettingsDialog {
     }
 }
 
+/// Does one of the indexed folders reach `folder`: is it one of them, or
+/// inside one, with nothing hidden on the way?
+fn reaches(config: &Config, folder: &str) -> bool {
+    config.roots.iter().any(|root| {
+        path_is_within(folder, root)
+            && (config.index_hidden
+                || !folder[root.len()..]
+                    .split(std::path::MAIN_SEPARATOR)
+                    .any(|part| {
+                        part.starts_with('.') || (cfg!(target_os = "macos") && part == "Library")
+                    }))
+    })
+}
+
 fn small_note(text: &str, color: egui::Color32) -> RichText {
     RichText::new(text).color(color).size(12.0)
 }
@@ -1161,7 +1315,7 @@ pub struct Welcome {
     path: String,
     error: Option<String>,
     picker: FolderPicker,
-    suggestions: Vec<(&'static str, String)>,
+    suggestions: Vec<(String, String)>,
 }
 
 impl Welcome {

@@ -121,6 +121,9 @@ jobs:
           # file table of a drive takes: there, the tests that do so must
           # not skip themselves.
           ANYTHING_REQUIRE_FILE_TABLE: ${{ runner.os == 'Windows' && '1' || '' }}
+          # The test that is a cloud provider registers a folder with the
+          # cloud files filter of Windows, which the Windows machines have.
+          ANYTHING_REQUIRE_CLOUD_FILES: ${{ runner.os == 'Windows' && '1' || '' }}
           # Asking for the newest version goes over the network and is
           # believed by the certificates that the system trusts, which only
           # a real system can show to work.

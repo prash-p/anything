@@ -28,6 +28,10 @@ name = "ocr"
 path = "tests/ocr.rs"
 
 [[test]]
+name = "online"
+path = "tests/online.rs"
+
+[[test]]
 name = "pageview"
 path = "tests/pageview.rs"
 
@@ -71,7 +75,8 @@ libc = "0.2"
 # The recogniser that is part of macOS (the Vision framework), in the
 # versions of these crates that the GUI's dependencies use as well.
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSError", "NSLocale", "NSRange", "NSString", "NSDictionary", "NSEnumerator"] }
+# NSFileManager and NSURL: giving a file back to the cloud (see `cloud.rs`).
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSError", "NSFileManager", "NSLocale", "NSRange", "NSString", "NSDictionary", "NSEnumerator", "NSURL"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFData"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColorSpace", "CGDataProvider", "CGImage", "objc2"] }
 objc2-vision = { version = "0.3", default-features = false, features = ["std", "VNObservation", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "VNTypes", "objc2-core-foundation", "objc2-core-graphics"] }
@@ -88,6 +93,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_IO",
+    "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_Threading",

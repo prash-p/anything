@@ -3,6 +3,8 @@
 //! The crate is UI-agnostic: the GUI and the command line tool are thin
 //! layers over [`Engine`](engine::Engine).
 
+pub mod cloud;
+pub mod cloudfolders;
 pub mod config;
 pub mod content;
 pub mod engine;

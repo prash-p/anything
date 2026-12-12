@@ -588,6 +588,48 @@ fn names_only_index_skips_contents() {
     assert!(sandbox.names(&["marmalade"]).is_empty());
 }
 
+/// Files that cloud storage keeps online: what the engine does with them
+/// has tests of its own, with a cloud to go with them; here, the command.
+#[test]
+fn reading_online_files_is_turned_on_and_off() {
+    let sandbox = Sandbox::new();
+    sandbox.index();
+    let shown = sandbox.ok(&["cloud"]);
+    assert!(
+        shown.contains("Reading files that are kept online: off"),
+        "{shown}"
+    );
+    assert!(shown.contains("cloud on"), "{shown}");
+    assert!(!sandbox.ok(&["status"]).contains("Online files"));
+
+    sandbox.ok(&["cloud", "on", "--max-size", "20"]);
+    let shown = sandbox.ok(&["cloud"]);
+    assert!(
+        shown.contains("Reading files that are kept online: on"),
+        "{shown}"
+    );
+    assert!(shown.contains("up to 20 MB each"), "{shown}");
+    let status = sandbox.ok(&["status"]);
+    assert!(status.contains("Online files:"), "{status}");
+    // Nothing here is kept online, and everything is found as before.
+    assert_eq!(sandbox.names(&["marmalade", "ext:docx"]), ["sample.docx"]);
+    let json = sandbox.ok(&["search", "--json", "walrus"]);
+    assert!(json.contains(r#""online":false"#), "{json}");
+
+    let none = sandbox.run(&["cloud", "on", "--max-size", "0"]);
+    assert_eq!(none.status.code(), Some(2));
+
+    sandbox.ok(&["cloud", "off"]);
+    let shown = sandbox.ok(&["cloud"]);
+    assert!(
+        shown.contains("Reading files that are kept online: off"),
+        "{shown}"
+    );
+    // The size is remembered for the next time.
+    sandbox.ok(&["cloud", "on"]);
+    assert!(sandbox.ok(&["cloud"]).contains("up to 20 MB each"));
+}
+
 #[test]
 fn helpful_errors() {
     let sandbox = Sandbox::new();

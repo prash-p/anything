@@ -379,6 +379,7 @@ mod tests {
             size: 0,
             mtime: 0,
             kind: None,
+            online: false,
         };
         let docs = table.upsert(root, "docs", folder, &mut dropped).index;
         let docs = table.dir_of_entry(docs).unwrap();
@@ -388,6 +389,7 @@ mod tests {
                 size: 1,
                 mtime: 0,
                 kind: None,
+                online: false,
             };
             table.upsert(docs, name, file, &mut dropped);
         }

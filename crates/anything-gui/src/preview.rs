@@ -50,6 +50,9 @@ const ZOOM_STEP: f32 = 1.25;
 const MARK: Color32 = Color32::from_rgba_premultiplied(97, 86, 0, 97);
 const CURRENT_MARK: Color32 = Color32::from_rgba_premultiplied(82, 48, 0, 82);
 const CURRENT_EDGE: Color32 = Color32::from_rgb(232, 98, 0);
+const KEPT_ONLINE: &str = "This file is kept online, and its contents have not been read. \
+                           Anything can read such files without keeping them on this \
+                           computer: see Settings, Indexing.";
 const WAITING_FOR_RECOGNITION: &str =
     "A scan: its text has not been read yet. Text recognition works through \
      scanned documents and pictures in the background, the newest first.";
@@ -288,6 +291,7 @@ impl PreviewPane {
                     });
                     Body::Loading
                 }
+                ContentState::Pending if row.info.online => Body::Note(KEPT_ONLINE),
                 ContentState::Pending if picture => Body::Note(WAITING_FOR_RECOGNITION),
                 ContentState::Pending => Body::Note("Waiting to be indexed…"),
                 ContentState::Failed if picture => {
@@ -868,6 +872,11 @@ impl PreviewPane {
 /// Whether a file is shown as pages, and if so, whether it is a picture.
 fn paged_kind(row: &RowInfo) -> Option<bool> {
     if row.info.is_dir || row.info.size == 0 || row.info.size > MAX_PAGED_BYTES {
+        return None;
+    }
+    // Drawing its pages would fetch a file that is kept online, to stay:
+    // of such a file, the text that was read is shown.
+    if row.info.online {
         return None;
     }
     let name = &row.info.name;

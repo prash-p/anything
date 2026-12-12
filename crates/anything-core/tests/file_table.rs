@@ -147,6 +147,7 @@ fn open(env: &Env, file_tables: FileTables, live: bool) -> Engine {
         live,
         recognition: Recognition::Off,
         file_tables,
+        online_files: anything_core::engine::OnlineFiles::System,
     })
     .unwrap();
     // What it does at start-up, it does by itself; what the tests then

@@ -153,8 +153,9 @@ pub fn extract_document(
 ) -> Result<Extracted, ExtractError> {
     let limit = options.max_text_bytes;
     // A file may have been moved to cloud storage since it was listed;
-    // reading it would bring it back.
-    if crate::walk::is_offline(path) {
+    // reading it would bring it back, to stay. Such a file is read
+    // through a copy (see `crate::cloud`).
+    if crate::cloud::stays_when_read(path) {
         return Err(std::io::Error::other("the contents are not on this computer").into());
     }
     // Surface missing/unreadable files as I/O errors regardless of how the

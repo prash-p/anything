@@ -56,6 +56,13 @@ pub struct Config {
     /// drive, which takes seconds where going through the folders takes
     /// minutes. Reading it takes the rights of an administrator.
     pub ntfs_fast_scan: bool,
+    /// Read the contents of files that cloud storage keeps online
+    /// (OneDrive, Google Drive, Dropbox, iCloud Drive, …): each is fetched,
+    /// read and given back, one at a time. Without this they are found by
+    /// name, and by what was read of them while they were on the computer.
+    pub cloud_read: bool,
+    /// Files that are kept online and larger than this are not fetched.
+    pub cloud_max_file_size_mb: u64,
 }
 
 impl Default for Config {
@@ -77,6 +84,8 @@ impl Default for Config {
             ocr_max_pages: 200,
             ocr_threads: 0,
             ntfs_fast_scan: false,
+            cloud_read: false,
+            cloud_max_file_size_mb: 64,
         }
     }
 }
@@ -347,6 +356,11 @@ impl Config {
     pub fn reads_pictures(&self) -> bool {
         self.index_contents && self.ocr && self.ocr_images
     }
+
+    /// Are files that are kept online fetched to be read?
+    pub fn reads_online_files(&self) -> bool {
+        self.index_contents && self.cloud_read
+    }
 }
 
 /// Where configuration and index data live.
@@ -394,6 +408,12 @@ impl DataPaths {
 
     pub fn content_dir(&self) -> PathBuf {
         self.data_dir.join("content")
+    }
+
+    /// Where the copy of a file that is kept online is while it is read
+    /// (see [`crate::cloud`]).
+    pub fn fetch_dir(&self) -> PathBuf {
+        self.data_dir.join("fetched")
     }
 
     pub fn log_file(&self) -> PathBuf {

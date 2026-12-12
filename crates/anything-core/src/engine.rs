@@ -9,6 +9,8 @@
 //!  file watcher ────events────▶ │ coordinator │ ◀─texts── (worker processes)
 //!  UI / CLI ───────commands───▶ └─────────────┘ ──scans─▶ reading threads
 //!                                 │        │    ◀─texts── (text recognition)
+//!                                 │        │    ──files─▶ fetching thread
+//!                                 │        │    ◀─texts── (files kept online)
 //!                          file table   content index
 //! ```
 //!
@@ -25,6 +27,18 @@
 //! page it has read (see [`crate::ocr::cache`]), and can be interrupted at
 //! any page.
 //!
+//! ### A third lane
+//!
+//! A file that cloud storage keeps online has to be fetched to be read,
+//! which costs the network and, for a moment, the disk. Such files stay
+//! out of the two lanes above. Where the configuration asks for them to be
+//! read, a third lane fetches them one at a time, newest first, each
+//! through a copy that is read and deleted while the file itself goes
+//! back to the cloud at once (see [`crate::cloud`]); the scanned pages
+//! among them are recognised right there, while the copy exists. Fetching
+//! stops by itself when files cannot be had, when the disk is nearly full,
+//! and for a folder whose provider does not take a file back.
+//!
 //! ### Crash consistency
 //!
 //! Entry ids tie the two stores together, so the order of writes matters:
@@ -37,7 +51,7 @@
 //! 3. at start-up, documents without a matching entry are dropped and
 //!    entries whose document is missing are queued again.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -49,6 +63,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crossbeam_channel::{bounded, never, select, unbounded, Receiver, Sender, TrySendError};
 use parking_lot::{Condvar, Mutex, RwLock};
 
+use crate::cloud::{self, CloudFiles, FetchError, Kept};
 use crate::config::{
     normalize_excluded_folder, normalize_root, path_is_within, Config, DataPaths, Excluder,
 };
@@ -95,6 +110,19 @@ const READING_COMMIT_INTERVAL: Duration = Duration::from_secs(20);
 const RECOGNIZER_CHECK_INTERVAL: Duration = Duration::from_secs(120);
 /// What has been recognised is kept up to this size on disk.
 const READING_CACHE_BYTES: u64 = 2 << 30;
+/// Files prepared per refill of the line of files that are kept online.
+const FETCH_BATCH: usize = 256;
+/// This much room is left on a disk, whatever is fetched.
+const FETCH_RESERVE: u64 = 1 << 30;
+/// A file that could not be fetched is left alone for this long.
+const FETCH_AGAIN_AFTER: Duration = Duration::from_secs(3600);
+/// How long nothing is fetched after a failure, by failures in a row: a
+/// file that cannot be had costs a moment, a connection that is gone is
+/// not asked every few seconds.
+const FETCH_PAUSES: [u64; 5] = [5, 30, 120, 600, 1800];
+/// How long the end of the engine waits for a file to go back to the
+/// cloud.
+const FETCH_FAREWELL: Duration = Duration::from_secs(5);
 /// Version of what the index holds; see `upgrade_index`.
 const INDEX_FORMAT: u32 = 2;
 
@@ -143,6 +171,27 @@ pub struct EngineOptions {
     /// Where the file tables of volumes come from, for the folders that
     /// the configuration wants listed from them.
     pub file_tables: FileTables,
+    /// What says which files cloud storage keeps online, and fetches them.
+    pub online_files: OnlineFiles,
+}
+
+/// What says which files are kept online, and fetches them.
+#[derive(Clone, Debug, Default)]
+pub enum OnlineFiles {
+    /// The system (see [`cloud::system`]).
+    #[default]
+    System,
+    /// This.
+    With(Arc<dyn CloudFiles>),
+}
+
+impl OnlineFiles {
+    fn files(&self) -> Arc<dyn CloudFiles> {
+        match self {
+            OnlineFiles::System => cloud::system(),
+            OnlineFiles::With(files) => files.clone(),
+        }
+    }
 }
 
 /// Where the file tables of volumes come from.
@@ -201,6 +250,7 @@ impl EngineOptions {
             file_tables: FileTables::System {
                 helper: std::env::current_exe().ok(),
             },
+            online_files: OnlineFiles::System,
         }
     }
 }
@@ -226,6 +276,9 @@ pub struct Status {
     pub scanning: Option<String>,
     /// Entries seen by the scan in progress.
     pub scanned_entries: u64,
+    /// The scan has come to a cloud drive that is mounted, which is
+    /// listed after everything else and answers in its own time.
+    pub scanning_cloud: bool,
     /// Files and folders in the index.
     pub entries: usize,
     pub folders: usize,
@@ -253,6 +306,37 @@ pub struct Status {
     /// Whether the most recent scan of a folder could take its list from
     /// the file table of the drive, when that is wanted.
     pub file_table: FileTableUse,
+    /// Files that cloud storage keeps online.
+    pub online: OnlineStatus,
+}
+
+/// What is being done about files that cloud storage keeps online.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OnlineStatus {
+    /// The configuration asks for them to be read.
+    pub enabled: bool,
+    /// Files that are kept online, read or not.
+    pub files: usize,
+    /// Those of them whose contents could be read and have not been:
+    /// found by name only, until they are.
+    pub unread: usize,
+    /// Scans and pictures among them that wait for text recognition
+    /// (what such a document has as text is read already). They are
+    /// fetched while there is somebody to read them.
+    pub scans: usize,
+    /// Those of the unread and the scans that are not fetched because
+    /// they are larger than the configuration allows.
+    pub too_large: usize,
+    /// Fetching is going on right now.
+    pub reading: bool,
+    /// The file being fetched.
+    pub current: Option<String>,
+    /// Files fetched since this engine was opened, and their bytes.
+    pub files_read: u64,
+    pub bytes_read: u64,
+    /// Why nothing is fetched at the moment, or not from everywhere,
+    /// although there is something to fetch.
+    pub problem: Option<String>,
 }
 
 /// What text recognition is doing.
@@ -762,6 +846,11 @@ impl Engine {
     /// of a file, and where on the page they are. `None` for a page that
     /// has not been read.
     pub fn recognized_page(&self, path: &Path, page: u32) -> Option<PageText> {
+        // What was read is filed under the contents of the file, and
+        // looking at those would fetch a file that is kept online.
+        if cloud::stays_when_read(path) {
+            return None;
+        }
         Cache::new(self.shared.paths.reading_cache_dir()).find_page(path, page)
     }
 
@@ -844,6 +933,10 @@ fn publish_counts(shared: &Shared) {
     status.content_indexed = counts.indexed;
     status.content_failed = counts.failed;
     status.ocr.waiting = counts.unread;
+    status.online.enabled = shared.config.read().reads_online_files();
+    status.online.files = counts.online;
+    status.online.unread = counts.online_unread;
+    status.online.scans = counts.online_scans;
     status.index_bytes = shared.content.disk_usage();
 }
 
@@ -873,8 +966,11 @@ struct ActiveScan {
     /// Directories that could not be read; their known contents are kept.
     failed_dirs: Vec<String>,
     entries: u64,
+    /// The listings that arrive are those of a cloud drive.
+    far: bool,
 }
 
+#[derive(Clone)]
 struct Job {
     id: u64,
     path: PathBuf,
@@ -883,6 +979,23 @@ struct Job {
     kind: ContentKind,
     size: u64,
     mtime: i64,
+    /// The state the entry was in when the job was made.
+    state: ContentState,
+}
+
+impl Job {
+    fn of(table: &FileTable, idx: u32, kind: ContentKind) -> Job {
+        Job {
+            id: table.id(idx),
+            path: PathBuf::from(table.path(idx)),
+            name: table.name(idx).to_string(),
+            dir: table.dir_path(idx).to_string(),
+            kind,
+            size: table.size(idx),
+            mtime: table.mtime(idx),
+            state: table.content_state(idx),
+        }
+    }
 }
 
 struct JobResult {
@@ -902,6 +1015,31 @@ enum Outcome {
     CalledOff,
     /// The recogniser itself does not work. The job remains to be done.
     NoReader(String),
+    /// From the third lane: a file that is kept online, fetched and read.
+    Fetched(Result<FetchedText, FetchError>),
+}
+
+/// What the third lane made of a file.
+struct FetchedText {
+    /// What the file says, or why that cannot be told.
+    text: Result<String, ExtractError>,
+    /// It has pages that only text recognition can read, and they have
+    /// not been read.
+    scans_left: bool,
+    /// What went wrong on the way, if something did.
+    problem: Option<String>,
+    /// The recogniser itself does not work, and how it says so.
+    no_reader: Option<String>,
+    /// The file is on the computer now, and why.
+    kept: Option<Kept>,
+}
+
+/// Which lane a job went through.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Lane {
+    Text,
+    Read,
+    Fetch,
 }
 
 struct Reading {
@@ -948,6 +1086,32 @@ struct ReaderPool {
     reader: Arc<Reader>,
 }
 
+/// A file to fetch, and who reads its scanned pages, if anybody does.
+struct FetchJob {
+    job: Job,
+    reader: Option<Arc<Reader>>,
+}
+
+/// The thread of the third lane.
+struct FetchPool {
+    jobs: Sender<FetchJob>,
+    results: Receiver<JobResult>,
+    /// Set when the lane is stopped: the file being fetched is given up.
+    called_off: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// How fetching is getting on; outlives the pools.
+#[derive(Default)]
+struct FetchProgress {
+    /// The file being fetched.
+    current: Mutex<Option<String>>,
+    files: AtomicU64,
+    bytes: AtomicU64,
+    /// Counts the changes of `current`.
+    steps: AtomicU64,
+}
+
 /// A content state to apply once the commit containing the document is done.
 struct Mark {
     id: u64,
@@ -957,8 +1121,8 @@ struct Mark {
     /// another by now, the mark is void.
     from: ContentState,
     state: ContentState,
-    /// From the second lane.
-    read: bool,
+    lane: Lane,
+    picture: bool,
 }
 
 struct Coordinator {
@@ -1022,6 +1186,36 @@ struct Coordinator {
     reader_name: Option<String>,
     /// How many of `marks` are from the second lane.
     read_marks: usize,
+
+    /// The third lane: files that are kept online.
+    cloud: Arc<dyn CloudFiles>,
+    fetchers: Option<FetchPool>,
+    fetch_queue: VecDeque<Job>,
+    being_fetched: HashSet<u64>,
+    /// Something may have joined the files to fetch.
+    need_fetch_refill: bool,
+    /// The last refill left files for the next.
+    fetch_backlog: bool,
+    fetch_refill_at: Option<Instant>,
+    /// How many files the last refill passed over as too large.
+    fetch_too_large: usize,
+    /// Fetching failed: nothing is fetched until then.
+    fetch_retry_at: Option<Instant>,
+    /// Failures in a row.
+    fetch_failures: u32,
+    /// Why, for people.
+    fetch_problem: Option<String>,
+    /// Files that could not be fetched, and when they are tried again.
+    fetch_deferred: HashMap<u64, Instant>,
+    /// The earliest of those times.
+    fetch_look_again: Option<Instant>,
+    /// Indexed folders whose provider did not take a file back, and what
+    /// it said. Nothing more is fetched from them: every file would stay.
+    fetch_refused: Vec<(String, String)>,
+    fetch_progress: Arc<FetchProgress>,
+    fetch_progress_seen: u64,
+    /// How many of `marks` are from the third lane.
+    fetch_marks: usize,
 
     marks: Vec<Mark>,
     /// Ids in `marks`: extracted, waiting for the next commit. Their table
@@ -1124,7 +1318,7 @@ fn spawn_readers(threads: usize, worker_exe: Option<PathBuf>, reader: Arc<Reader
 fn read_document(reader: &Reader, extractor: &mut Extractor, job: &Job) -> Outcome {
     let options = ExtractOptions::default();
     // What the document says by itself, and what is left to read.
-    let (mut pages, mut wanted) = if job.kind == ContentKind::Image {
+    let (pages, wanted) = if job.kind == ContentKind::Image {
         (Pages::default(), vec![0])
     } else {
         match extractor.extract_document(&job.path, job.kind, &options, job.size) {
@@ -1132,13 +1326,39 @@ fn read_document(reader: &Reader, extractor: &mut Extractor, job: &Job) -> Outco
             Err(e) => return Outcome::Read(Err(e)),
         }
     };
+    match read_pages(reader, extractor, job, pages, wanted) {
+        PagesRead::Done(result) => Outcome::Read(result),
+        PagesRead::CalledOff => Outcome::CalledOff,
+        PagesRead::NoReader(message) => Outcome::NoReader(message),
+    }
+}
+
+/// What became of reading the scanned pages of a document.
+enum PagesRead {
+    Done(Result<Reading, ExtractError>),
+    /// Reading was called off.
+    CalledOff,
+    /// The recogniser itself does not work.
+    NoReader(String),
+}
+
+/// Read the pages `wanted` of the file at `job.path` and put them where
+/// they belong among `pages`, the text the document has of its own.
+fn read_pages(
+    reader: &Reader,
+    extractor: &mut Extractor,
+    job: &Job,
+    mut pages: Pages,
+    mut wanted: Vec<u32>,
+) -> PagesRead {
+    let options = ExtractOptions::default();
     let limit = match reader.max_pages {
         0 => usize::MAX,
         limit => limit as usize,
     };
     let key = match Key::for_file(&job.path, &reader.id) {
         Ok(key) => key,
-        Err(e) => return Outcome::Read(Err(e.into())),
+        Err(e) => return PagesRead::Done(Err(e.into())),
     };
     let known = reader.cache.load(&key);
     if let (ContentKind::Image, Some(count)) = (job.kind, known.count) {
@@ -1150,7 +1370,7 @@ fn read_document(reader: &Reader, extractor: &mut Extractor, job: &Job) -> Outco
     let mut next = 0;
     while next < wanted.len().min(limit) {
         if reader.called_off.load(Ordering::Relaxed) {
-            return Outcome::CalledOff;
+            return PagesRead::CalledOff;
         }
         let page = wanted[next];
         *reader.progress.current.lock() = Some((
@@ -1178,9 +1398,9 @@ fn read_document(reader: &Reader, extractor: &mut Extractor, job: &Job) -> Outco
                         reader.progress.pages_read.fetch_add(1, Ordering::Relaxed);
                         Some(result.text)
                     }
-                    Err(ExtractError::Unavailable(message)) => return Outcome::NoReader(message),
+                    Err(ExtractError::Unavailable(message)) => return PagesRead::NoReader(message),
                     // The file is gone, or cannot be opened.
-                    Err(ExtractError::Io(e)) => return Outcome::Read(Err(ExtractError::Io(e))),
+                    Err(ExtractError::Io(e)) => return PagesRead::Done(Err(ExtractError::Io(e))),
                     Err(e) => {
                         failed += 1;
                         problem = Some(format!("page {}: {e}", page + 1));
@@ -1197,7 +1417,7 @@ fn read_document(reader: &Reader, extractor: &mut Extractor, job: &Job) -> Outco
     }
     let text = pages.into_text(options.max_text_bytes);
     if read == 0 && failed > 0 && text.trim().is_empty() {
-        return Outcome::Read(Err(ExtractError::Parse(problem.unwrap_or_default())));
+        return PagesRead::Done(Err(ExtractError::Parse(problem.unwrap_or_default())));
     }
     if problem.is_none() && wanted.len() > limit {
         problem = Some(format!(
@@ -1205,7 +1425,182 @@ fn read_document(reader: &Reader, extractor: &mut Extractor, job: &Job) -> Outco
             wanted.len()
         ));
     }
-    Outcome::Read(Ok(Reading { text, problem }))
+    PagesRead::Done(Ok(Reading { text, problem }))
+}
+
+/// What the thread of the third lane works with.
+struct Fetcher {
+    cloud: Arc<dyn CloudFiles>,
+    /// Where the copies are.
+    dir: PathBuf,
+    called_off: Arc<AtomicBool>,
+    progress: Arc<FetchProgress>,
+}
+
+fn spawn_fetchers(
+    cloud: Arc<dyn CloudFiles>,
+    dir: PathBuf,
+    worker_exe: Option<PathBuf>,
+    progress: Arc<FetchProgress>,
+) -> FetchPool {
+    // One job at a time (see `feed_fetchers`).
+    let (job_tx, job_rx) = bounded::<FetchJob>(1);
+    let (result_tx, result_rx) = bounded::<JobResult>(2);
+    let called_off = Arc::new(AtomicBool::new(false));
+    let fetcher = Fetcher {
+        cloud,
+        dir,
+        called_off: called_off.clone(),
+        progress,
+    };
+    let spawned = std::thread::Builder::new()
+        .name("fetch".into())
+        // Room for drawing pages in-process.
+        .stack_size(64 << 20)
+        .spawn(move || {
+            fetcher.cloud.prepare_thread();
+            // What a run that ended in the middle left behind.
+            cloud::recover_once(fetcher.cloud.as_ref(), &fetcher.dir);
+            let mut extractor = Extractor::new(worker_exe);
+            for FetchJob { job, reader } in job_rx {
+                let outcome = if fetcher.called_off.load(Ordering::Relaxed) {
+                    Outcome::Fetched(Err(FetchError::CalledOff))
+                } else {
+                    Outcome::Fetched(fetch_document(
+                        &fetcher,
+                        &mut extractor,
+                        &job,
+                        reader.as_deref(),
+                    ))
+                };
+                *fetcher.progress.current.lock() = None;
+                fetcher.progress.steps.fetch_add(1, Ordering::Relaxed);
+                if result_tx.send(JobResult { job, outcome }).is_err() {
+                    break;
+                }
+            }
+        });
+    let thread = match spawned {
+        Ok(thread) => Some(thread),
+        Err(e) => {
+            log::error!("cannot start the thread that fetches files: {e}");
+            None
+        }
+    };
+    FetchPool {
+        jobs: job_tx,
+        results: result_rx,
+        called_off,
+        thread,
+    }
+}
+
+/// Is there room for a file of `size` bytes to be fetched: for its copy,
+/// and for the file itself where reading brings it to its folder?
+fn room_for(fetcher: &Fetcher, job: &Job) -> Result<(), FetchError> {
+    let in_place = fetcher.cloud.fetches_in_place();
+    // The copy and the file may well be on the same disk.
+    let needed = FETCH_RESERVE.saturating_add(if in_place {
+        job.size.saturating_mul(2)
+    } else {
+        job.size
+    });
+    let _ = std::fs::create_dir_all(&fetcher.dir);
+    let mut places = vec![fetcher.dir.as_path()];
+    if in_place {
+        places.push(Path::new(&job.dir));
+    }
+    for place in places {
+        if fetcher
+            .cloud
+            .free_space(place)
+            .is_some_and(|free| free < needed)
+        {
+            return Err(FetchError::Io(io::Error::new(
+                io::ErrorKind::StorageFull,
+                format!("not enough room on the disk of {}", place.display()),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Fetch a file that is kept online, give it back, and read the copy:
+/// its text, and its scanned pages if there is somebody to read them.
+fn fetch_document(
+    fetcher: &Fetcher,
+    extractor: &mut Extractor,
+    job: &Job,
+    reader: Option<&Reader>,
+) -> Result<FetchedText, FetchError> {
+    *fetcher.progress.current.lock() = Some(job.name.clone());
+    fetcher.progress.steps.fetch_add(1, Ordering::Relaxed);
+    room_for(fetcher, job)?;
+    let wanted = cloud::Wanted {
+        path: &job.path,
+        id: job.id,
+        size: job.size,
+        mtime: job.mtime,
+    };
+    let fetched = cloud::fetch(
+        fetcher.cloud.as_ref(),
+        wanted,
+        &fetcher.dir,
+        &fetcher.called_off,
+    )?;
+    fetcher.progress.files.fetch_add(1, Ordering::Relaxed);
+    fetcher
+        .progress
+        .bytes
+        .fetch_add(fetched.bytes, Ordering::Relaxed);
+    // From here on the copy is the file.
+    let copy = Job {
+        path: fetched.path().to_path_buf(),
+        ..job.clone()
+    };
+    let mut read = FetchedText {
+        text: Ok(String::new()),
+        scans_left: false,
+        problem: None,
+        no_reader: None,
+        kept: fetched.kept.clone(),
+    };
+    let (pages, scanned) = if job.kind == ContentKind::Image {
+        (Pages::default(), vec![0])
+    } else {
+        let options = ExtractOptions::default();
+        match extractor.extract_document(&copy.path, copy.kind, &options, copy.size) {
+            Ok(document) if document.scanned_pages.is_empty() => {
+                read.text = Ok(document.text);
+                return Ok(read);
+            }
+            Ok(document) => {
+                read.text = Ok(document.text.clone());
+                (Pages::of(&document.text), document.scanned_pages)
+            }
+            Err(e) => {
+                read.text = Err(e);
+                return Ok(read);
+            }
+        }
+    };
+    let Some(reader) = reader else {
+        read.scans_left = true;
+        return Ok(read);
+    };
+    match read_pages(reader, extractor, &copy, pages, scanned) {
+        PagesRead::Done(Ok(reading)) => {
+            read.text = Ok(reading.text);
+            read.problem = reading.problem;
+        }
+        PagesRead::Done(Err(e)) => read.text = Err(e),
+        PagesRead::CalledOff => read.scans_left = true,
+        PagesRead::NoReader(message) => {
+            read.scans_left = true;
+            read.no_reader = Some(message);
+        }
+    }
+    Ok(read)
 }
 
 /// The state in which an entry of this kind waits for text recognition.
@@ -1237,9 +1632,10 @@ impl Coordinator {
     ) -> Coordinator {
         let config = shared.config.read().clone();
         let now = Instant::now();
+        let cloud = options.online_files.files();
         Coordinator {
             excluder: Arc::new(Excluder::new(&[], &[])),
-            walk_options: WalkOptions::from_config(&config),
+            walk_options: WalkOptions::with_cloud(&config, cloud.clone()),
             config: Config {
                 // Force the first `apply_config` to see every root as new.
                 roots: Vec::new(),
@@ -1285,6 +1681,23 @@ impl Coordinator {
             progress_seen: 0,
             reader_name: None,
             read_marks: 0,
+            cloud,
+            fetchers: None,
+            fetch_queue: VecDeque::new(),
+            being_fetched: HashSet::new(),
+            need_fetch_refill: true,
+            fetch_backlog: false,
+            fetch_refill_at: None,
+            fetch_too_large: 0,
+            fetch_retry_at: None,
+            fetch_failures: 0,
+            fetch_problem: None,
+            fetch_deferred: HashMap::new(),
+            fetch_look_again: None,
+            fetch_refused: Vec::new(),
+            fetch_progress: Arc::new(FetchProgress::default()),
+            fetch_progress_seen: 0,
+            fetch_marks: 0,
             marks: Vec::new(),
             awaiting_commit: HashSet::new(),
             files_read: 0,
@@ -1322,9 +1735,11 @@ impl Coordinator {
             let results = self.pool.as_ref().map(|p| p.results.clone());
             let never_read = never();
             let readings = self.readers.as_ref().map(|p| p.results.clone());
+            let never_fetched = never();
+            let fetched = self.fetchers.as_ref().map(|p| p.results.clone());
             let wait = if self.is_indexing() {
                 Duration::from_millis(50)
-            } else if self.is_reading() {
+            } else if self.is_reading() || self.is_fetching() {
                 // Results wake the loop by themselves.
                 Duration::from_millis(250)
             } else {
@@ -1354,6 +1769,12 @@ impl Coordinator {
                         self.status_dirty = true;
                     }
                 },
+                recv(fetched.as_ref().unwrap_or(&never_fetched)) -> result => {
+                    if let Ok(result) = result {
+                        self.handle_result(result);
+                        self.status_dirty = true;
+                    }
+                },
                 default(wait) => {}
             }
             self.housekeeping();
@@ -1370,8 +1791,25 @@ impl Coordinator {
             || !self.queue.is_empty()
             || !self.in_flight.is_empty()
             || (self.need_refill && !self.content_broken && self.config.index_contents)
-            || self.marks.len() > self.read_marks
+            || self.marks.len() > self.read_marks + self.fetch_marks
             || self.deletes_pending
+    }
+
+    /// Files that are kept online being fetched and read.
+    fn is_fetching(&self) -> bool {
+        self.fetching_ahead() || self.fetch_marks > 0
+    }
+
+    /// There are, or may be, files left to fetch, and nothing keeps them
+    /// from being fetched now.
+    fn fetching_ahead(&self) -> bool {
+        self.fetchers.is_some()
+            && !self.content_broken
+            && (!self.being_fetched.is_empty()
+                || (self.fetch_retry_at.is_none()
+                    && (self.need_fetch_refill
+                        || self.fetch_backlog
+                        || !self.fetch_queue.is_empty())))
     }
 
     /// Text recognition at work.
@@ -1400,9 +1838,15 @@ impl Coordinator {
         // What was read long ago of files that no longer exist is thrown
         // out once the cache has grown large.
         let cache = Cache::new(self.shared.paths.reading_cache_dir());
+        let cloud = self.cloud.clone();
+        let fetch_dir = self.shared.paths.fetch_dir();
         let tidy = std::thread::Builder::new()
             .name("tidy".into())
             .spawn(move || {
+                // A file that was being fetched when the program ended
+                // goes back to the cloud, whether files are fetched in
+                // this run or not.
+                cloud::recover_once(cloud.as_ref(), &fetch_dir);
                 let removed = cache.prune(READING_CACHE_BYTES);
                 if removed > 0 {
                     log::info!("text recognition cache: {removed} old entries removed");
@@ -1459,10 +1903,11 @@ impl Coordinator {
         }
     }
 
-    /// Entries may have joined those waiting for either lane.
+    /// Entries may have joined those waiting for any of the lanes.
     fn work_arrived(&mut self) {
         self.need_refill = true;
         self.need_reading_refill = true;
+        self.need_fetch_refill = true;
     }
 
     // -- configuration --------------------------------------------------------
@@ -1483,7 +1928,7 @@ impl Coordinator {
             always.push(dir);
         }
         self.excluder = Arc::new(Excluder::for_config(&new, &always));
-        self.walk_options = WalkOptions::from_config(&new);
+        self.walk_options = WalkOptions::with_cloud(&new, self.cloud.clone());
 
         let policy_changed = old.exclude != new.exclude
             || old.excluded_folders != new.excluded_folders
@@ -1576,8 +2021,66 @@ impl Coordinator {
             self.need_refill = true;
         }
         self.setup_recognition();
+        self.setup_fetching(asked);
         self.shared.changed();
         self.status_dirty = true;
+    }
+
+    /// Start or stop the third lane as the configuration wants it.
+    /// `asked`: the person using the program saved the settings, which is
+    /// also how they say "try again".
+    fn setup_fetching(&mut self, asked: bool) {
+        if asked {
+            self.fetch_again();
+        }
+        if !self.config.reads_online_files() {
+            self.stop_fetchers(false);
+            self.fetch_again();
+            return;
+        }
+        if self.fetchers.is_none() {
+            self.fetchers = Some(spawn_fetchers(
+                self.cloud.clone(),
+                self.shared.paths.fetch_dir(),
+                self.worker_exe.clone(),
+                self.fetch_progress.clone(),
+            ));
+        }
+        // The largest file that is fetched may be another now.
+        self.need_fetch_refill = true;
+    }
+
+    /// Forget what went wrong with fetching: everything is tried anew.
+    fn fetch_again(&mut self) {
+        self.fetch_retry_at = None;
+        self.fetch_failures = 0;
+        self.fetch_problem = None;
+        self.fetch_deferred.clear();
+        self.fetch_look_again = None;
+        self.fetch_refused.clear();
+        self.need_fetch_refill = true;
+    }
+
+    /// `farewell`: the engine is closing, and gives the file that is being
+    /// fetched a moment to go back to the cloud. (One that does not make
+    /// it goes back when the engine is next opened.)
+    fn stop_fetchers(&mut self, farewell: bool) {
+        if let Some(mut pool) = self.fetchers.take() {
+            pool.called_off.store(true, Ordering::Relaxed);
+            let thread = pool.thread.take();
+            // Without anybody to send jobs, the thread ends after the
+            // file it is at.
+            drop(pool);
+            if let (true, Some(thread)) = (farewell, thread) {
+                let asked = Instant::now();
+                while !thread.is_finished() && asked.elapsed() < FETCH_FAREWELL {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+        self.fetch_queue.clear();
+        self.being_fetched.clear();
+        *self.fetch_progress.current.lock() = None;
     }
 
     fn stop_pool(&mut self) {
@@ -1648,6 +2151,8 @@ impl Coordinator {
         });
         self.readers = Some(spawn_readers(threads, self.worker_exe.clone(), reader));
         self.need_reading_refill = true;
+        // Scans that are kept online have somebody to read them now.
+        self.need_fetch_refill = true;
     }
 
     fn stop_readers(&mut self) {
@@ -1659,6 +2164,8 @@ impl Coordinator {
         self.reading_queue.clear();
         self.being_read.clear();
         *self.progress.current.lock() = None;
+        // Scans that are kept online have nobody to read them now.
+        self.need_fetch_refill = true;
     }
 
     /// The recogniser stopped working under our hands.
@@ -1683,7 +2190,11 @@ impl Coordinator {
         {
             return;
         }
-        if self.shared.status.lock().ocr.waiting == 0 {
+        let waiting = {
+            let status = self.shared.status.lock();
+            status.ocr.waiting > 0 || (status.online.enabled && status.online.scans > 0)
+        };
+        if !waiting {
             self.recognizer_checked = Instant::now();
             return;
         }
@@ -1734,6 +2245,9 @@ impl Coordinator {
                     for root in roots {
                         self.queue_root(root, true);
                     }
+                    // "Look again" is meant for what could not be
+                    // fetched as well.
+                    self.fetch_again();
                     self.command_applied();
                 }
                 Command::Fs(events) => self.note_fs_events(events),
@@ -1794,7 +2308,9 @@ impl Coordinator {
             let (tx, rx) = bounded::<Listing>(512);
             let cancel = Arc::new(AtomicBool::new(false));
             let excluder = self.excluder.clone();
-            let options = self.walk_options;
+            // A cloud folder may have been mounted since the last look.
+            self.cloud.refresh();
+            let options = self.walk_options.clone();
             let watcher = self.watcher.clone();
             let thread_cancel = cancel.clone();
             let spawned = std::thread::Builder::new()
@@ -1850,6 +2366,7 @@ impl Coordinator {
                 cancel,
                 failed_dirs: Vec::new(),
                 entries: 0,
+                far: false,
             });
             self.status_dirty = true;
         }
@@ -1872,6 +2389,10 @@ impl Coordinator {
         }
         let mut removed_docs = Vec::new();
         let mut any_pending = false;
+        // What is kept online is the third lane's alone: a cloud drive
+        // that is listed, a thousand files at a time, has nothing for
+        // the first two to go through the table for.
+        let mut any_online = false;
         {
             let mut table = self.shared.table.write();
             for listing in &batch {
@@ -1886,14 +2407,20 @@ impl Coordinator {
                 };
                 for (name, meta) in &listing.entries {
                     let upsert = table.upsert(dir, name, *meta, &mut removed_docs);
-                    any_pending |= meta.kind.is_some()
+                    let pending = meta.kind.is_some()
                         && table.content_state(upsert.index) == ContentState::Pending;
+                    any_pending |= pending && !meta.online;
+                    any_online |= pending && meta.online;
                 }
             }
         }
         scan.entries += count as u64;
+        scan.far = batch
+            .last()
+            .is_some_and(|listing| self.cloud.is_far(Path::new(&listing.dir)));
         self.need_refill |= any_pending;
         self.need_reading_refill |= any_pending;
+        self.need_fetch_refill |= any_pending || any_online;
         self.table_dirty = true;
         self.status_dirty = true;
         self.shared.changed();
@@ -2089,7 +2616,12 @@ impl Coordinator {
         let mut candidates: Vec<(u8, i64, u32)> = Vec::new();
         for idx in table.pending_content() {
             let id = table.id(idx);
-            if self.in_flight.contains(&id) || self.awaiting_commit.contains(&id) {
+            // (A file that is being fetched is on the computer for a
+            // moment, and may be listed as such: it is spoken for.)
+            if self.in_flight.contains(&id)
+                || self.awaiting_commit.contains(&id)
+                || self.being_fetched.contains(&id)
+            {
                 continue;
             }
             let Some(kind) = table.kind(idx) else {
@@ -2114,15 +2646,7 @@ impl Coordinator {
             let Some(kind) = table.kind(idx) else {
                 continue;
             };
-            self.queue.push_back(Job {
-                id: table.id(idx),
-                path: PathBuf::from(table.path(idx)),
-                name: table.name(idx).to_string(),
-                dir: table.dir_path(idx).to_string(),
-                kind,
-                size: table.size(idx),
-                mtime: table.mtime(idx),
-            });
+            self.queue.push_back(Job::of(&table, idx, kind));
         }
         if deferred {
             self.need_refill = true;
@@ -2171,7 +2695,10 @@ impl Coordinator {
         let mut candidates: Vec<(i64, u32)> = Vec::new();
         for idx in table.awaiting_recognition() {
             let id = table.id(idx);
-            if self.being_read.contains(&id) || self.awaiting_commit.contains(&id) {
+            if self.being_read.contains(&id)
+                || self.awaiting_commit.contains(&id)
+                || self.being_fetched.contains(&id)
+            {
                 continue;
             }
             let mtime = table.mtime(idx);
@@ -2193,15 +2720,108 @@ impl Coordinator {
             let Some(kind) = table.kind(idx) else {
                 continue;
             };
-            self.reading_queue.push_back(Job {
-                id: table.id(idx),
-                path: PathBuf::from(table.path(idx)),
-                name: table.name(idx).to_string(),
-                dir: table.dir_path(idx).to_string(),
-                kind,
-                size: table.size(idx),
-                mtime: table.mtime(idx),
-            });
+            self.reading_queue.push_back(Job::of(&table, idx, kind));
+        }
+    }
+
+    /// Line up the files that are kept online, newest first.
+    fn refill_fetch(&mut self) {
+        if self.fetchers.is_none() || self.content_broken {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(at) = self.fetch_retry_at {
+            if now < at {
+                return;
+            }
+            self.fetch_retry_at = None;
+            self.need_fetch_refill = true;
+        }
+        if self.fetch_look_again.is_some_and(|at| now >= at) {
+            self.fetch_look_again = None;
+            self.need_fetch_refill = true;
+        }
+        let wanted = self.need_fetch_refill || (self.fetch_backlog && self.fetch_queue.is_empty());
+        if !wanted || self.fetch_refill_at.is_some_and(|at| now < at) {
+            return;
+        }
+        self.need_fetch_refill = false;
+        self.fetch_backlog = false;
+        // Going through the table is not free.
+        self.fetch_refill_at = Some(now + Duration::from_millis(500));
+        self.fetch_queue.clear();
+        self.fetch_deferred.retain(|_, until| *until > now);
+        self.fetch_look_again = self.fetch_deferred.values().min().copied();
+        let largest = self.config.cloud_max_file_size_mb.saturating_mul(1 << 20);
+        // Scans and pictures only when there is somebody to read them:
+        // fetching them for nothing would be fetching them twice.
+        let scans = self.readers.is_some();
+        let table = self.shared.table.read();
+        let mut too_large = 0;
+        let mut candidates: Vec<(i64, u32)> = Vec::new();
+        for idx in table.awaiting_fetch(scans) {
+            let id = table.id(idx);
+            if self.being_fetched.contains(&id) || self.awaiting_commit.contains(&id) {
+                continue;
+            }
+            if table.size(idx) > largest {
+                too_large += 1;
+                continue;
+            }
+            if self.fetch_deferred.contains_key(&id) {
+                continue;
+            }
+            if !self.fetch_refused.is_empty() {
+                let dir = table.dir_path(idx);
+                if self
+                    .fetch_refused
+                    .iter()
+                    .any(|(root, _)| path_is_within(dir, root))
+                {
+                    continue;
+                }
+            }
+            candidates.push((table.mtime(idx), idx));
+        }
+        if self.fetch_too_large != too_large {
+            self.fetch_too_large = too_large;
+            self.status_dirty = true;
+        }
+        let newest_first = |c: &(i64, u32)| (std::cmp::Reverse(c.0), c.1);
+        if candidates.len() > FETCH_BATCH {
+            candidates.select_nth_unstable_by_key(FETCH_BATCH, newest_first);
+            candidates.truncate(FETCH_BATCH);
+            self.fetch_backlog = true;
+        }
+        candidates.sort_unstable_by_key(newest_first);
+        for (_, idx) in candidates {
+            let Some(kind) = table.kind(idx) else {
+                continue;
+            };
+            self.fetch_queue.push_back(Job::of(&table, idx, kind));
+        }
+    }
+
+    fn feed_fetchers(&mut self) {
+        let Some(pool) = &self.fetchers else {
+            return;
+        };
+        // One at a time, and the next one when it is known what became
+        // of this one: if it could not be had, or was not taken back,
+        // the next is not asked for.
+        if self.fetch_retry_at.is_some() || !self.being_fetched.is_empty() {
+            return;
+        }
+        if let Some(job) = self.fetch_queue.pop_front() {
+            let id = job.id;
+            let reader = self.readers.as_ref().map(|pool| pool.reader.clone());
+            match pool.jobs.try_send(FetchJob { job, reader }) {
+                Ok(()) => {
+                    self.being_fetched.insert(id);
+                }
+                Err(TrySendError::Full(back)) => self.fetch_queue.push_front(back.job),
+                Err(TrySendError::Disconnected(_)) => {}
+            }
         }
     }
 
@@ -2253,7 +2873,182 @@ impl Coordinator {
                     self.recognizer_lost(&message);
                 }
             }
+            Outcome::Fetched(result) => self.fetched_result(job, result),
         }
+    }
+
+    /// The contents of a file that was to be read like any other are
+    /// kept online, it turns out: they went there after the file was
+    /// listed. Returns whether that is so; the file waits in the third
+    /// lane from now on.
+    fn went_online(&mut self, job: &Job) -> bool {
+        let online = std::fs::symlink_metadata(&job.path)
+            .is_ok_and(|metadata| metadata.is_file() && self.cloud.is_online(&job.path, &metadata));
+        if online {
+            let mut table = self.shared.table.write();
+            if let Some(idx) = table.index_of_id(job.id) {
+                table.set_online(idx, true);
+            }
+            drop(table);
+            self.table_dirty = true;
+            self.need_fetch_refill = true;
+        }
+        online
+    }
+
+    /// The third lane fetched a file, or could not.
+    fn fetched_result(&mut self, job: Job, result: Result<FetchedText, FetchError>) {
+        if !self.being_fetched.remove(&job.id) {
+            // Belongs to a lane that was stopped.
+            return;
+        }
+        let read = match result {
+            Ok(read) => read,
+            Err(FetchError::CalledOff) => {
+                self.need_fetch_refill = true;
+                return;
+            }
+            Err(FetchError::Changed) => {
+                // Not the file that was listed: its folder says what it
+                // is now.
+                if self.dirty.insert(job.dir.clone()) && self.dirty_since.is_none() {
+                    self.dirty_since = Some(Instant::now());
+                }
+                self.need_fetch_refill = true;
+                return;
+            }
+            Err(FetchError::Here) => {
+                // Somebody fetched it already: a file like any other.
+                if self.is_current(&job, job.state) {
+                    let mut table = self.shared.table.write();
+                    if let Some(idx) = table.index_of_id(job.id) {
+                        table.set_online(idx, false);
+                    }
+                    drop(table);
+                    self.table_dirty = true;
+                }
+                self.work_arrived();
+                return;
+            }
+            Err(FetchError::Io(e)) => {
+                self.fetch_failed(&job, &e);
+                return;
+            }
+        };
+        // Fetching works.
+        self.fetch_failures = 0;
+        self.fetch_problem = None;
+        match &read.kept {
+            None => {}
+            Some(Kept::Wanted(why)) => {
+                log::debug!("{}: stays on this computer: {why}", job.path.display())
+            }
+            Some(Kept::Refused(why)) => self.fetch_refused_by(&job, why),
+        }
+        if let Some(message) = &read.no_reader {
+            self.note_problem(&job, message);
+            self.recognizer_lost(message);
+        }
+        if self.content_broken {
+            // Fetched in vain; it is fetched again when the index can be
+            // written.
+            return;
+        }
+        if !self.is_current(&job, job.state) {
+            // Changed or gone in the meantime.
+            self.work_arrived();
+            return;
+        }
+        if let Some(problem) = &read.problem {
+            self.note_problem(&job, problem);
+        }
+        // What remains to be read of it, if anything, is its scans.
+        let left = awaiting_state(job.kind);
+        let state = match read.text {
+            Ok(_) if read.scans_left && job.state == left => {
+                // Nothing new was learnt: what the file says by itself is
+                // in the index (or, of a picture, nothing is).
+                return;
+            }
+            Ok(text) => {
+                let has_text = !text.trim().is_empty();
+                if has_text {
+                    if !self.add_document(&job, &text) {
+                        return;
+                    }
+                } else {
+                    // Remove a previous version of the document, if any.
+                    let _ = self.shared.content.delete(job.id);
+                }
+                if read.scans_left {
+                    left
+                } else if has_text {
+                    ContentState::Indexed
+                } else {
+                    ContentState::Failed
+                }
+            }
+            Err(e) => {
+                if !matches!(e, ExtractError::Binary) {
+                    self.note_problem(&job, &e.to_string());
+                }
+                let _ = self.shared.content.delete(job.id);
+                ContentState::Failed
+            }
+        };
+        self.mark(&job, job.state, state, Lane::Fetch);
+    }
+
+    /// A file could not be fetched. It is left alone for a while, and so
+    /// is fetching: a file that cannot be had is no reason to stop, a
+    /// connection that is gone is one.
+    fn fetch_failed(&mut self, job: &Job, error: &io::Error) {
+        let message = format!("cannot be fetched from the cloud: {error}");
+        self.note_problem(job, &message);
+        self.fetch_failures += 1;
+        let pause = FETCH_PAUSES[(self.fetch_failures as usize - 1).min(FETCH_PAUSES.len() - 1)];
+        let now = Instant::now();
+        self.fetch_retry_at = Some(now + Duration::from_secs(pause));
+        self.fetch_deferred.insert(job.id, now + FETCH_AGAIN_AFTER);
+        self.fetch_problem = Some(format!("{}: {error}", job.name));
+        log::warn!(
+            "{}: {message}; fetching again in {pause} s",
+            job.path.display()
+        );
+        // What waits in line waits out the pause.
+        self.fetch_queue.clear();
+        self.need_fetch_refill = true;
+        self.status_dirty = true;
+        self.publish_now = true;
+    }
+
+    /// The provider of a file did not take it back: the file is on the
+    /// computer now, and so would be every other one fetched from there.
+    /// Nothing more is fetched from the indexed folder it is in, until
+    /// the person using the program says to try again.
+    fn fetch_refused_by(&mut self, job: &Job, why: &str) {
+        let root = self
+            .config
+            .roots
+            .iter()
+            .find(|root| path_is_within(&job.dir, root))
+            .cloned()
+            .unwrap_or_else(|| job.dir.clone());
+        log::warn!(
+            "{}: read, but it could not be given back to the cloud ({why}) and is on \
+             this computer now; nothing more is fetched from {root}",
+            job.path.display()
+        );
+        self.note_problem(
+            job,
+            &format!("could not be given back to the cloud after reading: {why}"),
+        );
+        if !self.fetch_refused.iter().any(|(known, _)| *known == root) {
+            self.fetch_refused.push((root, why.to_string()));
+        }
+        self.fetch_queue.clear();
+        self.need_fetch_refill = true;
+        self.status_dirty = true;
     }
 
     /// Is the entry still as it was when the job was made?
@@ -2313,10 +3108,12 @@ impl Coordinator {
         self.marks.clear();
         self.awaiting_commit.clear();
         self.read_marks = 0;
+        self.fetch_marks = 0;
         self.uncommitted_bytes = 0;
         self.deletes_pending = false;
         self.queue.clear();
         self.reading_queue.clear();
+        self.fetch_queue.clear();
         self.status_dirty = true;
         self.publish_now = true;
     }
@@ -2342,16 +3139,18 @@ impl Coordinator {
         }
     }
 
-    fn mark(&mut self, job: &Job, from: ContentState, state: ContentState, read: bool) {
+    fn mark(&mut self, job: &Job, from: ContentState, state: ContentState, lane: Lane) {
         self.awaiting_commit.insert(job.id);
-        self.read_marks += usize::from(read);
+        self.read_marks += usize::from(lane == Lane::Read);
+        self.fetch_marks += usize::from(lane == Lane::Fetch);
         self.marks.push(Mark {
             id: job.id,
             size: job.size,
             mtime: job.mtime,
             from,
             state,
-            read,
+            lane,
+            picture: job.kind == ContentKind::Image,
         });
     }
 
@@ -2394,6 +3193,10 @@ impl Coordinator {
                 }
             }
             Err(e) => {
+                if matches!(e, ExtractError::Io(_)) && self.went_online(&job) {
+                    // Not read, and not for this lane to read.
+                    return;
+                }
                 // "Not text" is an expected outcome of probing unknown
                 // file types, not a problem worth reporting.
                 if !matches!(e, ExtractError::Binary) {
@@ -2404,7 +3207,7 @@ impl Coordinator {
                 ContentState::Failed
             }
         };
-        self.mark(&job, ContentState::Pending, state, false);
+        self.mark(&job, ContentState::Pending, state, Lane::Text);
         self.current_file = Some(job.name);
     }
 
@@ -2440,12 +3243,17 @@ impl Coordinator {
                 }
             }
             Err(e) => {
+                if matches!(e, ExtractError::Io(_)) && self.went_online(&job) {
+                    // What it has as text stays; its scans are for the
+                    // third lane now.
+                    return;
+                }
                 self.note_problem(&job, &e.to_string());
                 let _ = self.shared.content.delete(job.id);
                 ContentState::Failed
             }
         };
-        self.mark(&job, from, state, true);
+        self.mark(&job, from, state, Lane::Read);
     }
 
     fn maybe_commit(&mut self) {
@@ -2457,7 +3265,9 @@ impl Coordinator {
             && !self.need_refill
             && self.scan.is_none()
             && self.scan_queue.is_empty();
-        let only_read = !self.deletes_pending && self.marks.len() == self.read_marks;
+        // Only the slow lanes have delivered.
+        let only_read =
+            !self.deletes_pending && self.marks.len() == self.read_marks + self.fetch_marks;
         let since = self.last_commit.elapsed();
         let due = self.marks.len() >= MAX_UNCOMMITTED_DOCS
             || self.uncommitted_bytes >= MAX_UNCOMMITTED_BYTES
@@ -2465,7 +3275,7 @@ impl Coordinator {
                 // Text recognition delivers a document every few seconds:
                 // no reason to commit as often.
                 since >= READING_COMMIT_INTERVAL.max(self.commit_interval)
-                    || (drained && !self.reading_ahead())
+                    || (drained && !self.reading_ahead() && !self.fetching_ahead())
             } else {
                 since >= self.commit_interval || drained
             };
@@ -2496,6 +3306,7 @@ impl Coordinator {
         // Rule 2: only now are the documents safe.
         self.awaiting_commit.clear();
         self.read_marks = 0;
+        self.fetch_marks = 0;
         // Documents that were written for entries which are no longer read
         // (the rules changed while the file was being read).
         let mut stale = Vec::new();
@@ -2512,11 +3323,15 @@ impl Coordinator {
                     if table.mtime(idx) == mark.mtime && table.size(idx) == mark.size {
                         table.set_content_state(idx, mark.state);
                         // Now that its text is safe, the scan can be read.
-                        self.need_reading_refill |= mark.state == ContentState::Scanned;
+                        if mark.state == ContentState::Scanned {
+                            self.need_reading_refill = true;
+                            self.need_fetch_refill = true;
+                        }
                     } else {
                         // Changed after it was read: read it again.
                         self.need_refill = true;
                         self.need_reading_refill = true;
+                        self.need_fetch_refill = true;
                     }
                 }
             }
@@ -2531,6 +3346,9 @@ impl Coordinator {
         self.deletes_pending = false;
         self.uncommitted_bytes = 0;
         self.last_commit = Instant::now();
+        // The one moment the size of the index changes for good; it is
+        // not looked up while files pour in.
+        self.shared.status.lock().index_bytes = self.shared.content.disk_usage();
         // Removed with the next commit.
         self.delete_docs(stale);
         // Commit less often when commits are expensive.
@@ -2583,13 +3401,20 @@ impl Coordinator {
         self.look_for_recognizer();
         self.refill_reading();
         self.feed_readers();
+        self.refill_fetch();
+        self.feed_fetchers();
         self.maybe_commit();
 
         let indexing = self.is_indexing();
-        let busy = indexing || self.is_reading();
+        let busy = indexing || self.is_reading() || self.is_fetching();
         let steps = self.progress.steps.load(Ordering::Relaxed);
         if steps != self.progress_seen {
             self.progress_seen = steps;
+            self.status_dirty = true;
+        }
+        let steps = self.fetch_progress.steps.load(Ordering::Relaxed);
+        if steps != self.fetch_progress_seen {
+            self.fetch_progress_seen = steps;
             self.status_dirty = true;
         }
         if self.table_dirty {
@@ -2650,20 +3475,36 @@ impl Coordinator {
         // progress advances smoothly between commits.
         let (mut text_done, mut text_ok, mut text_scanned) = (0usize, 0usize, 0usize);
         let (mut read_done, mut read_ok, mut read_failed) = (0usize, 0usize, 0usize);
+        // Of the third lane: files that are no longer unread, scans
+        // that were found in them, and scans that were read.
+        let (mut fetch_text, mut fetch_scans, mut fetch_read) = (0usize, 0usize, 0usize);
+        let (mut fetch_ok, mut fetch_failed) = (0usize, 0usize);
         for mark in &self.marks {
-            match (mark.read, mark.state) {
-                (false, state) => {
+            match (mark.lane, mark.state) {
+                (Lane::Text, state) => {
                     text_done += 1;
                     text_ok += usize::from(state == ContentState::Indexed);
                     text_scanned += usize::from(state == ContentState::Scanned);
                 }
-                (true, state) => {
+                (Lane::Read, state) => {
                     read_done += 1;
                     read_ok += usize::from(state == ContentState::Indexed);
                     // Pictures without words are not failures.
                     read_failed += usize::from(
                         state == ContentState::Failed && mark.from == ContentState::Scanned,
                     );
+                }
+                (Lane::Fetch, state) => {
+                    let was_scan = mark.picture || mark.from == ContentState::Scanned;
+                    if was_scan {
+                        fetch_read += 1;
+                    } else {
+                        fetch_text += 1;
+                        fetch_scans += usize::from(state == ContentState::Scanned);
+                    }
+                    fetch_ok += usize::from(state == ContentState::Indexed);
+                    // Pictures without words are not failures.
+                    fetch_failed += usize::from(state == ContentState::Failed && !mark.picture);
                 }
             }
         }
@@ -2674,6 +3515,14 @@ impl Coordinator {
         let read_done = read_done.min(counts.unread + text_scanned);
         let read_ok = read_ok.min(read_done);
         let read_failed = read_failed.min(read_done - read_ok);
+        let fetch_text = fetch_text.min(counts.online_unread);
+        let fetch_scans = fetch_scans.min(fetch_text);
+        let fetch_read = fetch_read.min(counts.online_scans);
+        let fetch_ok = fetch_ok.min(fetch_text - fetch_scans + fetch_read);
+        let fetch_failed = fetch_failed.min(fetch_text - fetch_scans + fetch_read - fetch_ok);
+        let online_unread = counts.online_unread - fetch_text;
+        let online_scans = counts.online_scans + fetch_scans - fetch_read;
+        let fetching = self.is_fetching();
         let watch = match &self.watcher {
             None => WatchStatus::Off,
             Some(w) if w.lock().is_saturated() => WatchStatus::Limited,
@@ -2686,11 +3535,15 @@ impl Coordinator {
             busy,
             scanning: self.scan.as_ref().map(|s| s.label.clone()),
             scanned_entries: self.scan.as_ref().map_or(0, |s| s.entries),
+            scanning_cloud: self.scan.as_ref().is_some_and(|s| s.far),
             entries,
             folders,
             content_pending: counts.pending - text_done,
-            content_indexed: counts.indexed + text_ok + read_ok,
-            content_failed: counts.failed + (text_done - text_ok - text_scanned) + read_failed,
+            content_indexed: counts.indexed + text_ok + read_ok + fetch_ok,
+            content_failed: counts.failed
+                + (text_done - text_ok - text_scanned)
+                + read_failed
+                + fetch_failed,
             current_file: if indexing {
                 self.current_file.clone()
             } else {
@@ -2700,8 +3553,8 @@ impl Coordinator {
             watch,
             missing_roots: self.missing_roots.clone(),
             recent_errors: self.recent_errors.iter().cloned().collect(),
-            // Not looked up while files pour in; text recognition leaves
-            // time for it.
+            // Not looked up while files pour in (a commit does); text
+            // recognition leaves time for it.
             index_bytes: if indexing {
                 self.shared.status.lock().index_bytes
             } else {
@@ -2724,10 +3577,44 @@ impl Coordinator {
                 Some(tables) if self.config.ntfs_fast_scan => tables.latest(),
                 _ => FileTableUse::Off,
             },
+            online: OnlineStatus {
+                enabled: self.config.reads_online_files(),
+                files: counts.online,
+                unread: online_unread,
+                scans: online_scans,
+                too_large: self.fetch_too_large.min(online_unread + online_scans),
+                reading: fetching,
+                current: if fetching {
+                    self.fetch_progress.current.lock().clone()
+                } else {
+                    None
+                },
+                files_read: self.fetch_progress.files.load(Ordering::Relaxed),
+                bytes_read: self.fetch_progress.bytes.load(Ordering::Relaxed),
+                problem: self.fetch_trouble(),
+            },
         };
         *self.shared.status.lock() = status;
         // Published last so that `wait_idle` callers see the final status.
         self.shared.activity.set_working(busy);
+    }
+
+    /// Why files are not fetched, or not all of them, for people.
+    fn fetch_trouble(&self) -> Option<String> {
+        self.fetchers.as_ref()?;
+        if let Some((root, why)) = self.fetch_refused.first() {
+            return Some(format!(
+                "A file from {root} could not be given back to the cloud after it was \
+                 read ({why}), so nothing more is fetched from there."
+            ));
+        }
+        if self.fetch_retry_at.is_some() {
+            return self
+                .fetch_problem
+                .as_ref()
+                .map(|problem| format!("Could not be fetched: {problem}. Trying again shortly."));
+        }
+        None
     }
 
     fn shutdown(&mut self) {
@@ -2737,6 +3624,7 @@ impl Coordinator {
         self.watcher = None;
         self.pool = None;
         self.stop_readers();
+        self.stop_fetchers(true);
         if !self.content_broken && (!self.marks.is_empty() || self.deletes_pending) {
             self.commit();
         }

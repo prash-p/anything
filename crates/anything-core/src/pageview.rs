@@ -490,6 +490,11 @@ impl PageViewer {
         page: u32,
         fit: (u32, u32),
     ) -> Result<PageView, ExtractError> {
+        // Drawing a file that is kept online would bring it to the
+        // computer, to stay.
+        if crate::cloud::stays_when_read(path) {
+            return Err(std::io::Error::other("the contents are not on this computer").into());
+        }
         match &mut self.client {
             Some(client) => client.view(path, page, fit, DRAW_TIMEOUT),
             None => draw_guarded(path, page, fit),

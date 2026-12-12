@@ -814,6 +814,7 @@ mod tests {
                         size: *size,
                         mtime: NOW_NS - age * DAY_NS,
                         kind: text.map(|_| ContentKind::Text),
+                        online: false,
                     }
                 } else {
                     Meta {
@@ -821,6 +822,7 @@ mod tests {
                         size: 0,
                         mtime: NOW_NS - 1000 * DAY_NS,
                         kind: None,
+                        online: false,
                     }
                 };
                 let up = table.upsert(dir, part, meta, &mut dropped);

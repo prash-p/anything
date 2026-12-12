@@ -21,5 +21,15 @@ serde_json = "1.0.154"
 [dev-dependencies]
 tempfile = "3.27.0"
 
+# The test that is a cloud provider (tests/cloud_files.rs).
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_CloudFilters",
+    "Win32_Storage_FileSystem",
+    "Win32_System_CorrelationVector",
+    "Win32_System_IO",
+] }
+
 [build-dependencies]
 winresource = "0.1"

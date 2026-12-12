@@ -286,26 +286,30 @@ pub fn pick_folder(title: &str, start: Option<&str>) -> Option<String> {
 }
 
 /// Folders worth offering on first start: (label, path).
-pub fn suggested_folders() -> Vec<(&'static str, String)> {
-    let mut out: Vec<(&'static str, String)> = Vec::new();
-    let Some(dirs) = directories::UserDirs::new() else {
-        return out;
-    };
-    let mut add = |label: &'static str, path: Option<&Path>| {
+pub fn suggested_folders() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut add = |label: &str, path: Option<&Path>| {
         if let Some(path) = path {
             if path.is_dir() {
                 if let Some(text) = path.to_str() {
                     if !out.iter().any(|(_, existing)| existing == text) {
-                        out.push((label, text.to_string()));
+                        out.push((label.to_string(), text.to_string()));
                     }
                 }
             }
         }
     };
-    add("Home folder", Some(dirs.home_dir()));
-    add("Documents", dirs.document_dir());
-    add("Desktop", dirs.desktop_dir());
-    add("Downloads", dirs.download_dir());
+    if let Some(dirs) = directories::UserDirs::new() {
+        add("Home folder", Some(dirs.home_dir()));
+        add("Documents", dirs.document_dir());
+        add("Desktop", dirs.desktop_dir());
+        add("Downloads", dirs.download_dir());
+    }
+    // Cloud storage: on a Mac it is where indexing the home folder does
+    // not reach it.
+    for folder in anything_core::cloudfolders::folders().into_iter().take(4) {
+        add(&folder.name, Some(&folder.path));
+    }
     out
 }
 

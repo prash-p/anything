@@ -898,6 +898,7 @@ fn what_arrives_garbled_is_refused() {
 
 fn options(index_hidden: bool) -> WalkOptions {
     WalkOptions {
+        cloud: crate::cloud::system(),
         index_hidden,
         index_contents: true,
         index_unknown_as_text: true,
@@ -982,6 +983,7 @@ fn a_snapshot_is_listed_as_the_walk_would_list_the_folders() {
         size,
         mtime: date_ns(seconds),
         kind,
+        online: false,
     };
     let expected = BTreeMap::from([
         (
@@ -991,6 +993,7 @@ fn a_snapshot_is_listed_as_the_walk_would_list_the_folders() {
                 size: 0,
                 mtime: date_ns(200),
                 kind: None,
+                online: false,
             },
         ),
         (
@@ -1070,12 +1073,14 @@ fn what_the_file_system_says_of_a_link_is_taken() {
         size: 0,
         mtime: 5,
         kind: None,
+        online: false,
     };
     let file = Meta {
         is_dir: false,
         size: 7,
         mtime: 6,
         kind: None,
+        online: false,
     };
     let sent = list(
         &snapshot,
@@ -1142,7 +1147,8 @@ fn what_is_hidden_is_left_out_unless_wanted() {
                 .named(ROOT_REFERENCE, "plain.txt", WIN32)
                 .finish(),
         ),
-        // Its contents are not on this computer: listed, never read.
+        // Its contents are not on this computer: listed as such, for
+        // the lane that fetches what is kept online.
         (
             25,
             Record::new(FILE, 1, 0)
@@ -1159,10 +1165,10 @@ fn what_is_hidden_is_left_out_unless_wanted() {
         .map(|path| path.rsplit(['/', '\\']).next().unwrap())
         .collect();
     assert_eq!(names, ["elsewhere.txt", "plain.txt"]);
-    assert_eq!(
-        shown.entries[&join_path("root", "elsewhere.txt")].kind,
-        None
-    );
+    let elsewhere = &shown.entries[&join_path("root", "elsewhere.txt")];
+    assert!(elsewhere.online);
+    assert_eq!(elsewhere.kind, Some(crate::filetypes::ContentKind::Text));
+    assert!(!shown.entries[&join_path("root", "plain.txt")].online);
     assert_eq!(
         shown.entries[&join_path("root", "elsewhere.txt")].size,
         5000

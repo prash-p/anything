@@ -51,6 +51,8 @@ pub struct Palette {
     pub warning: Color32,
     pub error: Color32,
     pub good: Color32,
+    /// The cloud on the icon of a file that is kept online.
+    pub online: Color32,
 }
 
 impl Palette {
@@ -65,6 +67,7 @@ impl Palette {
                 warning: Color32::from_rgb(240, 180, 70),
                 error: Color32::from_rgb(240, 110, 100),
                 good: Color32::from_rgb(110, 200, 130),
+                online: Color32::from_rgb(130, 190, 245),
             }
         } else {
             Palette {
@@ -76,6 +79,7 @@ impl Palette {
                 warning: Color32::from_rgb(170, 105, 0),
                 error: Color32::from_rgb(190, 40, 40),
                 good: Color32::from_rgb(30, 130, 60),
+                online: Color32::from_rgb(40, 120, 205),
             }
         }
     }

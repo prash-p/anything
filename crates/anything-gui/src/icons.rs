@@ -43,6 +43,32 @@ pub fn paint_category(painter: &Painter, rect: Rect, category: Category) {
     }
 }
 
+/// A small cloud over the lower right corner of an icon: the contents of
+/// the file are kept online. `behind` is the colour of what the icon is
+/// on, for a rim that sets the cloud off from the icon.
+pub fn paint_online_badge(painter: &Painter, icon: Rect, color: Color32, behind: Color32) {
+    let w = icon.width() * 0.66;
+    let h = w * 0.6;
+    let left = icon.right() - w * 0.74;
+    let bottom = icon.bottom() + h * 0.08;
+    let puffs = [
+        (pos2(left + w * 0.26, bottom - h * 0.34), h * 0.34),
+        (pos2(left + w * 0.52, bottom - h * 0.52), h * 0.46),
+        (pos2(left + w * 0.78, bottom - h * 0.32), h * 0.32),
+    ];
+    let base = Rect::from_min_max(
+        pos2(left + w * 0.26, bottom - h * 0.42),
+        pos2(left + w * 0.78, bottom),
+    );
+    for grow in [1.2, 0.0] {
+        let paint = if grow > 0.0 { behind } else { color };
+        painter.rect_filled(base.expand(grow), 0.0, paint);
+        for (centre, radius) in puffs {
+            painter.circle_filled(centre, radius + grow, paint);
+        }
+    }
+}
+
 fn paint_folder(painter: &Painter, rect: Rect, color: Color32) {
     let w = rect.width();
     let h = rect.height();

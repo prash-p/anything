@@ -85,6 +85,7 @@ fn open(env: &Env, recognition: Recognition) -> Engine {
         live: false,
         recognition,
         file_tables: FileTables::Off,
+        online_files: anything_core::engine::OnlineFiles::System,
     })
     .unwrap()
 }

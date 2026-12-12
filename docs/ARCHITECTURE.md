@@ -166,9 +166,10 @@ and passes it by — so a folder that was chosen for indexing is indexed
 wherever it lies, and the settings refuse to exclude one, or a folder that
 holds one. A change to either list is a change of the rules: the indexed
 folders are listed again, and what the listing no longer shows leaves the
-index with everything below it. On macOS a file that iCloud keeps only online
-(`SF_DATALESS`) is listed by name and never read, so that indexing does not
-download a library.
+index with everything below it. A file that cloud storage keeps online is
+listed like any other, with a mark that says so (`Meta::online`): reading
+it is the business of a lane of its own, see [Files kept
+online](#files-kept-online-cloudrs-cloudfoldersrs).
 
 A file is considered changed when its size or modification time differs, so
 a re-scan of an unchanged tree does no reading at all.
@@ -356,6 +357,120 @@ a document — so the engine has a second lane for it.
 Without a recogniser the lane simply stays empty: scans keep their `Scanned`
 mark, and the engine looks for a recogniser again every two minutes while
 any are waiting.
+
+## Files kept online (`cloud.rs`, `cloudfolders.rs`)
+
+Cloud storage can leave a placeholder on the computer in place of a file:
+name, size and date are there, the contents come when the file is read —
+and then they stay, which is why such files must not be read like others.
+An index that read a cloud folder would download it.
+
+What can be had without the contents is had without them: the listing
+shows a placeholder like any file, so it is found by name from the first
+scan. For the contents there are two ways. One is to ask the provider's
+servers to search (Microsoft Graph, the Drive API): no download at all,
+but an account and a token for every provider, an answer only while
+online, and somebody else's idea of matching. The other is to let the
+text through the computer once and keep it — which is what an index is.
+Anything does the second, and so stays what it is: one index, one way of
+searching, nothing sent anywhere.
+
+```text
+  third lane (one thread)
+  ───────────────────────
+  placeholder ─▶ copy the bytes ─▶ give the original back ─▶ read the copy ─▶ index
+                 (data/fetched)     (a placeholder again)     text, and scanned    │
+                                                              pages if somebody    ▼
+                                                              can read them      delete the copy
+```
+
+- **What "online" is** (`cloud.rs`, `CloudFiles`). On Windows, a file with
+  one of the attributes `RECALL_ON_DATA_ACCESS`, `RECALL_ON_OPEN` or
+  `OFFLINE`: the placeholders of the cloud files filter (OneDrive, Dropbox,
+  iCloud Drive, Box) and what older software marks as kept elsewhere. On
+  macOS, `SF_DATALESS`: iCloud Drive and every File Provider. On Linux
+  there are no placeholders; a file is online when it is on a mount whose
+  type says cloud (`fuse.rclone`, `fuse.onedriver`, … — the list is in
+  `cloudfolders.rs`), told by its device number. Network file systems of
+  the ordinary kind are not on the list.
+- **The table** keeps the mark in a flag bit (`FLAG_ONLINE`). A row keeps
+  its content state whatever becomes of the mark, so a file that was read
+  and then sent away by its owner stays searchable; `pending_content` and
+  `awaiting_recognition` pass online rows by, and `awaiting_fetch` lists
+  them.
+- **Fetching** (`cloud::fetch`). The bytes are copied to
+  `data/fetched/copy-<id>.<ext>` (readable by the user alone), and the
+  original is given back before the copy is so much as parsed: a slow
+  parser, or text recognition over two hundred pages, holds no disk space
+  of the cloud folder. Before the first byte is asked for, a note with the
+  file's path is written next to the copies; a run that ends in between
+  finds it at the next start and gives the file back then
+  (`cloud::recover`). Size and date are compared before and after, and a
+  file that changed meanwhile is neither indexed nor sent away — somebody
+  is working on it.
+- **Giving back.** Windows: a provider says, when it registers its folder,
+  whether other programs may turn its files back into placeholders
+  (`CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED`), and
+  `CfGetSyncRootInfoByPath` tells. Where they may, it is done at once:
+  `CfDehydratePlaceholder` on a handle from `CfOpenFileWithOplock`, which
+  lets go the moment another program opens the file. Where they may not,
+  the file is marked `UNPINNED`, which is how any program says "not needed
+  here", and the provider frees the space itself; `fetch` waits to see it
+  done. The question is asked first because `CfDehydratePlaceholder` does
+  not refuse where it is not allowed: it waits for the provider, holding
+  the very lock that keeps the provider from acting, for as long as the
+  caller lives — the provider test found that out. `cldapi.dll` is loaded
+  when first needed, so the program starts on a Windows without it. A file
+  that is pinned, in use or not in sync stays, and that is no failure.
+  macOS:
+  `NSFileManager.evictUbiquitousItem(at:)`, which is *Remove Download*;
+  the thread first allows itself to materialise dataless files
+  (`setiopolicy_np`), since a process started by `launchd` is otherwise
+  refused. Linux: nothing to give back — what a mount keeps is its cache.
+- **Scheduling** (`engine.rs`). One thread, one file at a time, the next
+  only when it is known what became of the last; newest first, drawn up
+  anew whenever something arrives. The lane is off unless the
+  configuration asks for it (`cloud_read`), skips files above
+  `cloud_max_file_size_mb`, and leaves a gigabyte of the disk alone. A
+  file that cannot be fetched pauses the lane (5 s, 30 s, … 30 min) and is
+  itself left for an hour: one bad file does not stop the rest, and a
+  missing connection is not hammered. A file that is not taken back stops
+  the lane for the indexed folder it is in, until the person says to try
+  again (saving the settings, or a rescan) — the failure that would
+  otherwise fill a disk one file at a time. Marks and commits work as in
+  the other lanes.
+- **Scans** that are kept online are read while their copy exists: the
+  lane borrows the second lane's reader (`read_pages`), and what was
+  recognised goes to the same cache, which is keyed by the contents and so
+  serves the file wherever it is kept. Without a recogniser, documents are
+  fetched once for their text and marked `Scanned`, pictures are not
+  fetched at all, and both wait for one.
+- **Elsewhere.** `extract_document` and `PageViewer::view` refuse a file
+  whose contents would come to stay (`cloud::stays_when_read`): a file can
+  go online between being listed and being read. The first two lanes hand
+  such a file over to the third instead of calling it unreadable. The
+  preview shows the stored text and draws no pages of a file that is
+  online.
+- **Listing** (`walk.rs`). Placeholders are listed from the disk, like any
+  other file. A mount is not: every folder of it is a question to a
+  server, and one answer can take as long as a thousand folders of the
+  disk. The walk therefore keeps two piles of folders, those that are
+  near and those that are far (`CloudFiles::is_far`, on Linux: under the
+  mount point of a cloud drive), and takes from the second only when the
+  first is empty; while near folders are still being listed, and so may
+  bring more, half the threads stay out of the far ones. Before that, a
+  walk that came by the mount went into it with every thread, and the
+  folders of the disk that were still on the pile waited until the whole
+  drive was listed — nothing of them was found or read for that long. The
+  engine notes when the listings that arrive are far ones
+  (`Status::scanning_cloud`), so that a scan which takes an hour says why.
+- **Cloud folders** (`cloudfolders.rs`) are looked for where the providers
+  put them, to be offered for indexing — which matters on macOS, where
+  they are inside the hidden Library.
+
+Not done: Google's own documents (`.gdoc` and the like) are pointers, not
+files, and reading them would take the Drive API. Ranges of a file are not
+fetched; the parsers want whole files.
 
 ## Showing pages (`pageview.rs`)
 
@@ -691,6 +806,24 @@ takes notes.
   the rights of an administrator, which the CI machines have; elsewhere
   they say that they were skipped. What no test can do is answer the
   question Windows asks: the helper is started there without it.
+- Files kept online are tested in three layers. `cloud.rs` has unit tests
+  of fetching, giving back and recovery against a stand-in for the system.
+  `crates/anything-core/tests/online.rs` drives the engine's third lane
+  with a cloud that is none: ordinary files of which a stand-in says
+  "online", which notes every fetch and release and can be told to refuse,
+  to be unreachable, or to have a full disk. And on Windows
+  `crates/anything-cli/tests/cloud_files.rs` is a cloud provider: it
+  registers a folder with the system's cloud files filter, fills it with
+  placeholders and serves their contents, while the real `anything-cli`,
+  in a process of its own, lists the folder (nothing may be fetched for
+  that), reads it, and has to leave every file a placeholder again — once
+  with a provider that lets others free the space, once with one that
+  does it itself when asked. It runs where the folder can be registered,
+  which CI requires (`ANYTHING_REQUIRE_CLOUD_FILES`). There is no such
+  test for macOS: a File Provider is an application extension with
+  entitlements, which a test cannot bring along, so what is tested there
+  is the flag, the refusal for an ordinary file, and everything above the
+  system through the stand-in.
 - `crates/anything-cli/tests/cli.rs` runs the command line program end to
   end.
 - The updater (`crates/anything-gui/src/update/`) is tested against a web

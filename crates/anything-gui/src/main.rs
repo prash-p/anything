@@ -304,6 +304,7 @@ fn main() -> ExitCode {
         file_tables: FileTables::System {
             helper: std::env::current_exe().ok(),
         },
+        online_files: anything_core::engine::OnlineFiles::System,
     }) {
         Ok(engine) => Arc::new(engine),
         Err(e) => {

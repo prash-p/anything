@@ -1193,11 +1193,12 @@ pub fn list(
                     mtime: entry.mtime,
                     hidden: entry.attributes & (ATTRIBUTE_HIDDEN | ATTRIBUTE_SYSTEM) != 0,
                     reparse: false,
-                    offline: entry.attributes
-                        & (ATTRIBUTE_OFFLINE
-                            | ATTRIBUTE_RECALL_ON_OPEN
-                            | ATTRIBUTE_RECALL_ON_DATA_ACCESS)
-                        != 0,
+                    online: !entry.is_dir
+                        && entry.attributes
+                            & (ATTRIBUTE_OFFLINE
+                                | ATTRIBUTE_RECALL_ON_OPEN
+                                | ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+                            != 0,
                 };
                 admit(entry.name, seen, options)
             };
