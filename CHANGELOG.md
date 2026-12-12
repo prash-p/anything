@@ -36,6 +36,12 @@
     mount count as kept online: found by name, and read only with the
     setting on. **This is a change**: before, indexing such a mount read
     every file on it, which downloaded all of it.
+  - Such a mount is listed after everything else. It answers one folder
+    at a time, over the network, and a scan that went into it as it came
+    by kept the folders of the disk waiting behind it — for minutes, or
+    for hours on a large drive. Now what is on the computer is listed and
+    read first, and the status bar says *Listing cloud folders* when only
+    the mount is left.
   - On the command line: `anything-cli cloud` shows what is kept online
     and which cloud folders the computer has, `cloud on [--max-size MB]`
     and `cloud off` change the setting; `status` has a line for it, and
@@ -49,6 +55,9 @@
     through the sync program that is installed, as opening a file does.
 - The preview no longer tries to draw the pages of a file that is kept
   online, which would have fetched it; it shows the text that was read.
+- **Settings → Index** said *0 B on disk* for as long as the first scan
+  of a new index took. The size is now brought up to date whenever what
+  was read is saved.
 
 ## 0.5.1
 

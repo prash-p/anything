@@ -711,7 +711,11 @@ mount`, onedriver, google-drive-ocamlfuse, gcsfuse, s3fs and the like —
 and every file on it is fetched when it is read. Anything recognises such
 mounts by their type and treats their files as kept online: names always,
 contents with the setting. What the mount keeps of a file that was read
-is the mount's business (its cache settings). A mount does not report
+is the mount's business (its cache settings). Listing such a mount takes
+as long as its server takes to answer, folder by folder, so it is listed
+after everything on the computer, and nothing waits for it: the status
+bar says *Listing cloud folders* while it goes on, and the files of the
+mount join the results as they are listed. A mount does not report
 changes made elsewhere, so those are picked up by the periodic re-scan or
 `F5`. Clients that keep everything on the disk (Dropbox, Insync,
 `onedrive`) are ordinary folders. Network drives (NFS, SMB, SSHFS) are

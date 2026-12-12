@@ -53,6 +53,11 @@ struct State {
     free: Option<u64>,
     /// A file that somebody writes to in the moment it is fetched.
     written_to: Option<String>,
+    /// A folder that is a cloud drive, mounted: all in it is kept online,
+    /// and listing it is a question to a server.
+    drive: Option<PathBuf>,
+    /// The server does not answer for now.
+    drive_is_slow: bool,
 }
 
 fn name_of(path: &Path) -> String {
@@ -96,7 +101,23 @@ impl Cloud {
 
 impl CloudFiles for Cloud {
     fn is_online(&self, path: &Path, _: &Metadata) -> bool {
+        if self.is_far(path) {
+            // The answer about a file of the drive comes when the server
+            // gives it.
+            while self.state.lock().drive_is_slow {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            return true;
+        }
         Cloud::is_online(self, path)
+    }
+
+    fn is_far(&self, dir: &Path) -> bool {
+        let state = self.state.lock();
+        state
+            .drive
+            .as_ref()
+            .is_some_and(|drive| dir.starts_with(drive))
     }
 
     fn open(&self, path: &Path) -> io::Result<File> {
@@ -346,6 +367,75 @@ fn names_are_found_and_nothing_is_fetched_unless_asked() {
     // Not on a second look either.
     engine.rescan();
     assert!(engine.wait_idle(WAIT));
+    assert!(env.cloud.log().is_empty());
+}
+
+/// A cloud drive that is mounted in the middle of the folders, and slow
+/// to answer, as they are: a folder is a question to a server there.
+#[test]
+fn a_slow_cloud_drive_keeps_nothing_of_the_disk_waiting() {
+    let env = env();
+    // Folders on both sides of the drive, in whatever order they come.
+    for n in 0..30 {
+        let dir = env.docs.join(format!("{}-{n}", ["aaa", "zzz"][n % 2]));
+        std::fs::create_dir_all(dir.join("deeper")).unwrap();
+        for (file, text) in [("note.txt", "quokka"), ("deeper/more.txt", "numbat")] {
+            let path = dir.join(file);
+            std::fs::write(&path, format!("the {text} of folder {n}")).unwrap();
+            age(&path, 2);
+        }
+    }
+    let drive = env.docs.join("Drive");
+    for (dir, file) in [
+        ("", "budget1.txt"),
+        ("2023", "budget2.txt"),
+        ("2024/reports", "budget3.txt"),
+    ] {
+        let dir = drive.join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(file);
+        std::fs::write(&path, "the wombat objected").unwrap();
+        age(&path, 2);
+    }
+    env.cloud.set(|state| {
+        state.drive = Some(drive.clone());
+        state.drive_is_slow = true;
+    });
+    let engine = env.open();
+    // However this test ends, the drive answers in the end.
+    struct Answers(Arc<Cloud>);
+    impl Drop for Answers {
+        fn drop(&mut self) {
+            self.0.set(|state| state.drive_is_slow = false);
+        }
+    }
+    let answers = Answers(env.cloud.clone());
+    engine.add_root(&env.root()).unwrap();
+
+    // All that is on the disk is listed, read, and found, while the
+    // drive has not said a thing.
+    eventually("what is on the disk is found by its contents", || {
+        found(&engine, "quokka").len() == 30 && found(&engine, "numbat").len() == 30
+    });
+    let status = engine.status();
+    assert!(status.busy);
+    assert!(status.scanning.is_some(), "{status:?}");
+    assert_eq!(status.content_indexed, 60);
+    assert_eq!(status.online.files, 0);
+    assert!(found(&engine, "budget").is_empty());
+    // And the index says how large it is by now, not how large it was
+    // when it was begun.
+    assert!(status.index_bytes > 1_000, "{}", status.index_bytes);
+
+    // The drive answers: its files are found by name, kept online.
+    drop(answers);
+    assert!(engine.wait_idle(WAIT));
+    assert_eq!(found(&engine, "budget").len(), 3);
+    assert!(entry(&engine, "budget3.txt").online);
+    assert!(found(&engine, "wombat").is_empty());
+    let status = engine.status();
+    assert_eq!(status.online.files, 3);
+    assert_eq!(status.content_indexed, 60);
     assert!(env.cloud.log().is_empty());
 }
 

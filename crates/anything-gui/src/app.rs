@@ -1522,13 +1522,23 @@ impl AnythingApp {
                 let total = status.content_pending + status.content_indexed + status.content_failed;
                 if let Some(root) = &status.scanning {
                     ui.spinner();
-                    ui.label(small(
+                    let what = if status.scanning_cloud {
+                        "Listing cloud folders in"
+                    } else {
+                        "Scanning"
+                    };
+                    let label = ui.label(small(
                         &format!(
-                            "Scanning {root}  ·  {} entries",
+                            "{what} {root}  ·  {} entries",
                             format_count(status.scanned_entries)
                         ),
                         palette.dim,
                     ));
+                    if status.scanning_cloud {
+                        label.on_hover_text(
+                            "Everything on this computer is listed already. A cloud drive                              that is mounted answers one folder at a time, over the network,                              so listing it takes as long as the drive takes; its files join                              the results as they are listed.",
+                        );
+                    }
                 } else if status.content_pending > 0 {
                     let done = total - status.content_pending;
                     ui.add(

@@ -110,6 +110,14 @@ pub trait CloudFiles: Send + Sync + fmt::Debug {
     /// Look again at what is kept online where (before a folder is gone
     /// through).
     fn refresh(&self) {}
+
+    /// Is listing this folder a question to a server, as it is on a cloud
+    /// drive that is mounted? Such folders are gone through after all the
+    /// others: one answer can take as long as a whole disk of the ordinary
+    /// kind.
+    fn is_far(&self, _dir: &Path) -> bool {
+        false
+    }
 }
 
 /// What became of the request to give a file's space back.
@@ -494,6 +502,19 @@ impl CloudFiles for System {
     fn refresh(&self) {
         #[cfg(target_os = "linux")]
         self.mounts.refresh();
+    }
+
+    fn is_far(&self, dir: &Path) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.mounts.reach(dir)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // Placeholders are listed from the disk.
+            let _ = dir;
+            false
+        }
     }
 }
 
@@ -1080,6 +1101,7 @@ mod sys {
     mod linux {
         use std::fs::Metadata;
         use std::os::unix::fs::MetadataExt;
+        use std::path::{Path, PathBuf};
         use std::time::{Duration, Instant};
 
         use parking_lot::RwLock;
@@ -1088,10 +1110,17 @@ mod sys {
         /// somebody asks.
         const FRESH: Duration = Duration::from_secs(10);
 
-        /// The devices of the cloud drives that are mounted.
+        /// The cloud drives that are mounted: their devices, and where
+        /// they are.
         #[derive(Debug, Default)]
         pub struct Mounts {
-            known: RwLock<Option<(Instant, Vec<u64>)>>,
+            known: RwLock<Option<(Instant, Drives)>>,
+        }
+
+        #[derive(Debug, Default, PartialEq, Eq)]
+        pub struct Drives {
+            devices: Vec<u64>,
+            points: Vec<PathBuf>,
         }
 
         impl Mounts {
@@ -1100,14 +1129,23 @@ mod sys {
                 if !metadata.is_file() {
                     return false;
                 }
-                if let Some((_, devices)) = &*self.known.read() {
-                    return devices.contains(&metadata.dev());
+                self.asked(|drives| drives.devices.contains(&metadata.dev()))
+            }
+
+            /// Is the folder on one of them, going by where it is?
+            pub fn reach(&self, dir: &Path) -> bool {
+                self.asked(|drives| drives.points.iter().any(|point| dir.starts_with(point)))
+            }
+
+            fn asked(&self, question: impl Fn(&Drives) -> bool) -> bool {
+                if let Some((_, drives)) = &*self.known.read() {
+                    return question(drives);
                 }
                 self.refresh();
                 self.known
                     .read()
                     .as_ref()
-                    .is_some_and(|(_, devices)| devices.contains(&metadata.dev()))
+                    .is_some_and(|(_, drives)| question(drives))
             }
 
             pub fn refresh(&self) {
@@ -1116,28 +1154,35 @@ mod sys {
                         return;
                     }
                 }
-                let devices = std::fs::read_to_string("/proc/self/mountinfo")
-                    .map(|text| cloud_devices(&text))
+                let drives = std::fs::read_to_string("/proc/self/mountinfo")
+                    .map(|text| cloud_drives(&text))
                     .unwrap_or_default();
-                *self.known.write() = Some((Instant::now(), devices));
+                *self.known.write() = Some((Instant::now(), drives));
             }
         }
 
-        /// The device numbers of the cloud drives in a list of mounts
-        /// (`/proc/self/mountinfo`): "36 35 0:52 / /mnt/drive rw,nosuid -
-        /// fuse.rclone remote: rw,user_id=1000".
-        pub fn cloud_devices(mountinfo: &str) -> Vec<u64> {
-            let mut devices: Vec<u64> = mountinfo
+        /// The cloud drives in a list of mounts (`/proc/self/mountinfo`):
+        /// "36 35 0:52 / /mnt/drive rw,nosuid - fuse.rclone remote:
+        /// rw,user_id=1000".
+        pub fn cloud_drives(mountinfo: &str) -> Drives {
+            let mut drives = Drives::default();
+            for (device, _, point) in mountinfo
                 .lines()
                 .filter_map(crate::cloudfolders::cloud_mount)
-                .filter_map(|(device, _, _)| {
-                    let (major, minor) = device.split_once(':')?;
+            {
+                let number = device.split_once(':').and_then(|(major, minor)| {
                     Some(libc::makedev(major.parse().ok()?, minor.parse().ok()?))
-                })
-                .collect();
-            devices.sort_unstable();
-            devices.dedup();
-            devices
+                });
+                if let Some(number) = number {
+                    drives.devices.push(number);
+                    drives.points.push(point);
+                }
+            }
+            drives.devices.sort_unstable();
+            drives.devices.dedup();
+            drives.points.sort_unstable();
+            drives.points.dedup();
+            drives
         }
 
         #[cfg(test)]
@@ -1157,11 +1202,30 @@ mod sys {
 a line that is not one
 517 28 x:y / /odd rw - fuse.rclone odd rw
 ";
+                let drives = cloud_drives(mounts);
+                assert_eq!(drives.devices, [libc::makedev(0, 52), libc::makedev(0, 53)]);
                 assert_eq!(
-                    cloud_devices(mounts),
-                    [libc::makedev(0, 52), libc::makedev(0, 53)]
+                    drives.points,
+                    ["/home/me/My Drive", "/home/me/OneDrive", "/home/me/again"].map(PathBuf::from)
                 );
-                assert!(cloud_devices("").is_empty());
+                assert_eq!(cloud_drives(""), Drives::default());
+            }
+
+            #[test]
+            fn a_folder_is_far_when_it_is_on_a_cloud_drive() {
+                let mounts = Mounts::default();
+                *mounts.known.write() = Some((
+                    Instant::now(),
+                    cloud_drives(
+                        "512 28 0:52 / /home/me/Drive rw - fuse.rclone gdrive: rw\n\
+                         28 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw\n",
+                    ),
+                ));
+                assert!(mounts.reach(Path::new("/home/me/Drive")));
+                assert!(mounts.reach(Path::new("/home/me/Drive/Reports/2024")));
+                assert!(!mounts.reach(Path::new("/home/me")));
+                assert!(!mounts.reach(Path::new("/home/me/Drive2")));
+                assert!(!mounts.reach(Path::new("/home/me/Documents")));
             }
 
             #[test]
@@ -1172,6 +1236,7 @@ a line that is not one
                 let mounts = Mounts::default();
                 assert!(!mounts.holds(&std::fs::metadata(&file).unwrap()));
                 assert!(!mounts.holds(&std::fs::metadata(tmp.path()).unwrap()));
+                assert!(!mounts.reach(tmp.path()));
             }
         }
     }

@@ -315,12 +315,38 @@ struct WorkQueue {
 
 struct WorkState {
     stack: Vec<String>,
+    /// Folders whose listing is a question to a server
+    /// ([`crate::cloud::CloudFiles::is_far`]): gone through when there is
+    /// nothing else to do.
+    far: Vec<String>,
     active: usize,
+    /// How many of those at work are listing a folder that is far.
+    active_far: usize,
+}
+
+impl WorkState {
+    /// The next folder to list, and whether it is far. Those that are
+    /// near come first, all of them: one answer from a cloud drive can
+    /// take as long as a thousand folders of the disk, and a walk that
+    /// went into the drive as it came by would keep everything behind it
+    /// waiting. While folders that are near are still being listed, and
+    /// so may bring more, half the threads stay out of the far ones.
+    fn next(&mut self, threads: usize) -> Option<(String, bool)> {
+        if let Some(dir) = self.stack.pop() {
+            return Some((dir, false));
+        }
+        let near_at_work = self.active > self.active_far;
+        if near_at_work && self.active_far >= (threads / 2).max(1) {
+            return None;
+        }
+        self.far.pop().map(|dir| (dir, true))
+    }
 }
 
 /// Walk the trees rooted at `start` with `threads` threads, sending one
 /// [`Listing`] per directory to `out`. A directory's listing is always sent
-/// before the listings of its sub-directories.
+/// before the listings of its sub-directories, and folders on a cloud
+/// drive that is mounted are listed after all the others.
 ///
 /// `before_read` is invoked with each directory path just before it is read
 /// (used to install file system watches without missing changes).
@@ -336,17 +362,22 @@ pub fn walk(
     cancel: &AtomicBool,
     before_read: &(dyn Fn(&str) + Sync),
 ) {
+    let threads = threads.max(1);
+    let is_far = |dir: &str| options.cloud.is_far(Path::new(dir));
+    let (far, near): (Vec<String>, Vec<String>) = start.into_iter().partition(|dir| is_far(dir));
     let queue = WorkQueue {
         state: Mutex::new(WorkState {
-            stack: start,
+            stack: near,
+            far,
             active: 0,
+            active_far: 0,
         }),
         wake: Condvar::new(),
     };
     let stopped = AtomicBool::new(false);
     let stop = || stopped.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed);
     std::thread::scope(|scope| {
-        for i in 0..threads.max(1) {
+        for i in 0..threads {
             let builder = std::thread::Builder::new().name(format!("walk-{i}"));
             let spawned = builder.spawn_scoped(scope, || loop {
                 let dir = {
@@ -355,9 +386,10 @@ pub fn walk(
                         if stop() {
                             break None;
                         }
-                        if let Some(dir) = state.stack.pop() {
+                        if let Some((dir, far)) = state.next(threads) {
                             state.active += 1;
-                            break Some(dir);
+                            state.active_far += usize::from(far);
+                            break Some((dir, far));
                         }
                         if state.active == 0 {
                             break None;
@@ -365,18 +397,20 @@ pub fn walk(
                         queue.wake.wait_for(&mut state, Duration::from_millis(50));
                     }
                 };
-                let Some(dir) = dir else {
+                let Some((dir, far)) = dir else {
                     queue.wake.notify_all();
                     return;
                 };
                 before_read(&dir);
                 let listing = read_listing(&dir, excluder, options);
-                let subdirs: Vec<String> = listing
+                // What is in a folder that is far is far; a folder that
+                // is near may hold the place where a drive is mounted.
+                let (subdirs_far, subdirs): (Vec<String>, Vec<String>) = listing
                     .entries
                     .iter()
                     .filter(|(_, meta)| meta.is_dir)
                     .map(|(name, _)| join_path(&dir, name))
-                    .collect();
+                    .partition(|sub| far || is_far(sub));
                 // The parent's listing goes out before its children become
                 // available to other threads.
                 if out.send(listing).is_err() {
@@ -384,7 +418,9 @@ pub fn walk(
                 }
                 let mut state = queue.state.lock();
                 state.stack.extend(subdirs);
+                state.far.extend(subdirs_far);
                 state.active -= 1;
+                state.active_far -= usize::from(far);
                 drop(state);
                 queue.wake.notify_all();
             });
@@ -670,6 +706,122 @@ mod tests {
         );
         drop(tx);
         assert_eq!(rx.iter().count(), 0);
+    }
+
+    /// A cloud drive that is mounted wherever a folder is called "Drive".
+    #[derive(Debug)]
+    struct Mounted;
+
+    impl CloudFiles for Mounted {
+        fn is_online(&self, path: &Path, _: &Metadata) -> bool {
+            self.is_far(path)
+        }
+
+        fn release(&self, _: &Path) -> io::Result<crate::cloud::Released> {
+            Ok(crate::cloud::Released::Wanted(
+                "it is where its mount keeps it",
+            ))
+        }
+
+        fn is_far(&self, dir: &Path) -> bool {
+            dir.components().any(|part| part.as_os_str() == "Drive")
+        }
+    }
+
+    /// The folders in the order they were listed, relative to the root.
+    fn order_of_listing(root: &Path, threads: usize) -> Vec<String> {
+        let excluder = Excluder::new(&[], &[]);
+        let options = WalkOptions {
+            cloud: Arc::new(Mounted),
+            ..options()
+        };
+        let (tx, rx) = unbounded();
+        let root = root.to_str().unwrap().to_string();
+        walk(
+            vec![root.clone()],
+            &excluder,
+            &options,
+            threads,
+            &tx,
+            &AtomicBool::new(false),
+            &|_| {},
+        );
+        drop(tx);
+        rx.iter()
+            .map(|listing| listing.dir[root.len()..].replace('\\', "/"))
+            .collect()
+    }
+
+    #[test]
+    fn folders_of_a_cloud_drive_are_listed_after_all_the_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Whatever order a folder gives its entries in, some folder of
+        // the disk comes after the drive, and some before.
+        for dir in [
+            "Drive/2023/reports",
+            "Drive/2024",
+            "aaa/deep/deeper/deepest",
+            "zzz/deep/deeper",
+            "Documents/Drive/inner",
+            "Documents/letters",
+        ] {
+            std::fs::create_dir_all(tmp.path().join(dir)).unwrap();
+            std::fs::write(tmp.path().join(dir).join("file.txt"), "text").unwrap();
+        }
+        let is_far = |dir: &String| dir.split('/').any(|part| part == "Drive");
+
+        let order = order_of_listing(tmp.path(), 1);
+        assert_eq!(order.len(), 16, "{order:?}");
+        let first_far = order.iter().position(is_far).unwrap();
+        assert_eq!(first_far, 10, "{order:?}");
+        assert!(order[first_far..].iter().all(is_far), "{order:?}");
+        // Every folder after the one it is in, far or near.
+        for (at, dir) in order.iter().enumerate().skip(1) {
+            let parent = &dir[..dir.rfind('/').unwrap()];
+            let parent_at = order.iter().position(|other| other == parent).unwrap();
+            assert!(parent_at < at, "{dir} before {parent}: {order:?}");
+        }
+
+        // With several at work, all of it is still listed, once.
+        let mut all = order_of_listing(tmp.path(), 4);
+        let mut expected = order;
+        all.sort();
+        expected.sort();
+        assert_eq!(all, expected);
+    }
+
+    #[test]
+    fn what_is_far_waits_while_what_is_near_may_bring_more() {
+        let mut state = WorkState {
+            stack: vec!["near".into()],
+            far: vec!["far-1".into(), "far-2".into(), "far-3".into()],
+            active: 0,
+            active_far: 0,
+        };
+        // Near first.
+        assert_eq!(state.next(4), Some(("near".into(), false)));
+        state.active = 1;
+        // It is being listed and may bring more: two of four may go far.
+        assert_eq!(state.next(4), Some(("far-3".into(), true)));
+        (state.active, state.active_far) = (2, 1);
+        assert_eq!(state.next(4), Some(("far-2".into(), true)));
+        (state.active, state.active_far) = (3, 2);
+        assert_eq!(state.next(4), None);
+        // It brought more: that goes first.
+        state.stack.push("near/sub".into());
+        assert_eq!(state.next(4), Some(("near/sub".into(), false)));
+        // Nothing near is left or at work: everybody may go far.
+        (state.active, state.active_far) = (2, 2);
+        assert_eq!(state.next(4), Some(("far-1".into(), true)));
+        assert_eq!(state.next(4), None);
+        // One alone goes far while near is at work, rather than stand by.
+        let mut state = WorkState {
+            stack: Vec::new(),
+            far: vec!["far".into()],
+            active: 1,
+            active_far: 0,
+        };
+        assert_eq!(state.next(1), Some(("far".into(), true)));
     }
 
     #[test]

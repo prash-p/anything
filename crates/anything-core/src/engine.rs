@@ -276,6 +276,9 @@ pub struct Status {
     pub scanning: Option<String>,
     /// Entries seen by the scan in progress.
     pub scanned_entries: u64,
+    /// The scan has come to a cloud drive that is mounted, which is
+    /// listed after everything else and answers in its own time.
+    pub scanning_cloud: bool,
     /// Files and folders in the index.
     pub entries: usize,
     pub folders: usize,
@@ -963,6 +966,8 @@ struct ActiveScan {
     /// Directories that could not be read; their known contents are kept.
     failed_dirs: Vec<String>,
     entries: u64,
+    /// The listings that arrive are those of a cloud drive.
+    far: bool,
 }
 
 #[derive(Clone)]
@@ -2361,6 +2366,7 @@ impl Coordinator {
                 cancel,
                 failed_dirs: Vec::new(),
                 entries: 0,
+                far: false,
             });
             self.status_dirty = true;
         }
@@ -2383,6 +2389,10 @@ impl Coordinator {
         }
         let mut removed_docs = Vec::new();
         let mut any_pending = false;
+        // What is kept online is the third lane's alone: a cloud drive
+        // that is listed, a thousand files at a time, has nothing for
+        // the first two to go through the table for.
+        let mut any_online = false;
         {
             let mut table = self.shared.table.write();
             for listing in &batch {
@@ -2397,15 +2407,20 @@ impl Coordinator {
                 };
                 for (name, meta) in &listing.entries {
                     let upsert = table.upsert(dir, name, *meta, &mut removed_docs);
-                    any_pending |= meta.kind.is_some()
+                    let pending = meta.kind.is_some()
                         && table.content_state(upsert.index) == ContentState::Pending;
+                    any_pending |= pending && !meta.online;
+                    any_online |= pending && meta.online;
                 }
             }
         }
         scan.entries += count as u64;
+        scan.far = batch
+            .last()
+            .is_some_and(|listing| self.cloud.is_far(Path::new(&listing.dir)));
         self.need_refill |= any_pending;
         self.need_reading_refill |= any_pending;
-        self.need_fetch_refill |= any_pending;
+        self.need_fetch_refill |= any_pending || any_online;
         self.table_dirty = true;
         self.status_dirty = true;
         self.shared.changed();
@@ -3331,6 +3346,9 @@ impl Coordinator {
         self.deletes_pending = false;
         self.uncommitted_bytes = 0;
         self.last_commit = Instant::now();
+        // The one moment the size of the index changes for good; it is
+        // not looked up while files pour in.
+        self.shared.status.lock().index_bytes = self.shared.content.disk_usage();
         // Removed with the next commit.
         self.delete_docs(stale);
         // Commit less often when commits are expensive.
@@ -3517,6 +3535,7 @@ impl Coordinator {
             busy,
             scanning: self.scan.as_ref().map(|s| s.label.clone()),
             scanned_entries: self.scan.as_ref().map_or(0, |s| s.entries),
+            scanning_cloud: self.scan.as_ref().is_some_and(|s| s.far),
             entries,
             folders,
             content_pending: counts.pending - text_done,
@@ -3534,8 +3553,8 @@ impl Coordinator {
             watch,
             missing_roots: self.missing_roots.clone(),
             recent_errors: self.recent_errors.iter().cloned().collect(),
-            // Not looked up while files pour in; text recognition leaves
-            // time for it.
+            // Not looked up while files pour in (a commit does); text
+            // recognition leaves time for it.
             index_bytes: if indexing {
                 self.shared.status.lock().index_bytes
             } else {

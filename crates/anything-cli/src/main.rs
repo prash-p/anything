@@ -345,7 +345,12 @@ fn progress_line(status: &Status) -> String {
     let mut parts = Vec::new();
     if let Some(root) = &status.scanning {
         parts.push(format!(
-            "scanning {root} ({} entries)",
+            "{} {root} ({} entries)",
+            if status.scanning_cloud {
+                "listing cloud folders in"
+            } else {
+                "scanning"
+            },
             format_count(status.scanned_entries)
         ));
     }

@@ -451,6 +451,19 @@ searching, nothing sent anywhere.
   such a file over to the third instead of calling it unreadable. The
   preview shows the stored text and draws no pages of a file that is
   online.
+- **Listing** (`walk.rs`). Placeholders are listed from the disk, like any
+  other file. A mount is not: every folder of it is a question to a
+  server, and one answer can take as long as a thousand folders of the
+  disk. The walk therefore keeps two piles of folders, those that are
+  near and those that are far (`CloudFiles::is_far`, on Linux: under the
+  mount point of a cloud drive), and takes from the second only when the
+  first is empty; while near folders are still being listed, and so may
+  bring more, half the threads stay out of the far ones. Before that, a
+  walk that came by the mount went into it with every thread, and the
+  folders of the disk that were still on the pile waited until the whole
+  drive was listed — nothing of them was found or read for that long. The
+  engine notes when the listings that arrive are far ones
+  (`Status::scanning_cloud`), so that a scan which takes an hour says why.
 - **Cloud folders** (`cloudfolders.rs`) are looked for where the providers
   put them, to be offered for indexing — which matters on macOS, where
   they are inside the hidden Library.
