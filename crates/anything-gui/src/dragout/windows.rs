@@ -12,6 +12,8 @@ use std::cell::{Cell, RefCell};
 use std::os::windows::ffi::OsStrExt as _;
 use std::sync::Arc;
 
+use crate::i18n::t;
+
 use windows::core::PCWSTR;
 use windows::Win32::System::Com::{IBindCtx, IDataObject};
 use windows::Win32::System::Ole::{
@@ -124,7 +126,7 @@ pub fn drag(paths: &[String], progress: Arc<Progress>) -> Result<(), String> {
         "Cannot drag the files".to_string()
     };
     let Some(window) = STARTER.get() else {
-        return Err("Files cannot be dragged out of the window".to_string());
+        return Err(t("Files cannot be dragged out of the window").to_string());
     };
     // SAFETY: the thread was made ready in `prepare`.
     let files = unsafe { data_object(paths) }.map_err(failed)?;

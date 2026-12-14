@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::desktop::{Activation, Command, Desktop};
 use crate::dragout::{DragOut, Ended, Feedback};
+use crate::i18n::{self, t, tf, Language};
 use crate::icons::{self, Symbol};
 use crate::openwith::{self, Program};
 use crate::platform;
@@ -33,6 +34,8 @@ use crate::workers::Latest;
 #[serde(default)]
 pub struct UiState {
     pub theme: ThemeChoice,
+    /// The language of the interface; by default the one of the system.
+    pub language: Language,
     pub show_preview: bool,
     /// 0 = everything, 1 = names, 2 = contents.
     pub mode: u8,
@@ -57,6 +60,7 @@ impl Default for UiState {
     fn default() -> Self {
         UiState {
             theme: ThemeChoice::System,
+            language: Language::System,
             show_preview: true,
             mode: 0,
             match_case: false,
@@ -366,6 +370,8 @@ impl AnythingApp {
             .and_then(|storage| eframe::get_value(storage, eframe::APP_KEY))
             .unwrap_or_default();
         state.theme.apply(ctx);
+        // Before anything is drawn: every label asks for its language.
+        i18n::set(state.language);
         let filters = filters::load(&engine.paths().filters_file());
         // A search that was handed over is a search of everything; so is
         // one under a filter that is no more.
@@ -702,9 +708,9 @@ impl AnythingApp {
             .toggle_saved(&search, self.state.remember_searches);
         self.toast(
             if saved {
-                "Search saved"
+                t("Search saved")
             } else {
-                "Search no longer saved"
+                t("Search no longer saved")
             },
             false,
         );
@@ -731,7 +737,10 @@ impl AnythingApp {
     fn update_notice(&mut self, ui: &mut Ui, palette: &Palette) {
         let view = self.updater.view();
         if let Some(News::Updated(version)) = &view.news {
-            self.toast(format!("Anything is now version {version}"), false);
+            self.toast(
+                tf("Anything is now version {}", &[&version.to_string()]),
+                false,
+            );
             if let Some(toast) = &mut self.toast {
                 toast.lifetime = Duration::from_millis(5000);
             }
@@ -962,8 +971,8 @@ impl AnythingApp {
         self.note_search(true);
         self.toast(
             match items.len() {
-                1 => "Path copied".to_string(),
-                count => format!("{} paths copied", format_count(count as u64)),
+                1 => t("Path copied").to_string(),
+                count => tf("{} paths copied", &[&format_count(count as u64)]),
             },
             false,
         );
@@ -979,8 +988,8 @@ impl AnythingApp {
         self.note_search(true);
         self.toast(
             match items.len() {
-                1 => "Name copied".to_string(),
-                count => format!("{} names copied", format_count(count as u64)),
+                1 => t("Name copied").to_string(),
+                count => tf("{} names copied", &[&format_count(count as u64)]),
             },
             false,
         );
@@ -1009,13 +1018,16 @@ impl AnythingApp {
                 }
             }
             let mut text = match (copied, items.as_slice()) {
-                (1, [one]) => format!("{} copied", one.name),
-                _ => format!("{} copied", items_text(copied)),
+                (1, [one]) => tf("{} copied", &[&one.name]),
+                _ => tf("{} copied", &[&items_text(copied)]),
             };
             if copied < items.len() {
                 text.push_str(&format!(
-                    " ({} no longer exist)",
-                    format_count((items.len() - copied) as u64)
+                    " ({})",
+                    tf(
+                        "{} no longer exist",
+                        &[&format_count((items.len() - copied) as u64)],
+                    ),
                 ));
             }
             Some(Ok(text))
@@ -1033,10 +1045,9 @@ impl AnythingApp {
                 // Let go of in the meantime: there is nothing to carry.
             } else if chosen > DRAGGED_AT_ONCE {
                 self.toast(
-                    format!(
+                    tf(
                         "{} are too many to drag at once (up to {})",
-                        items_text(chosen),
-                        format_count(DRAGGED_AT_ONCE as u64)
+                        &[&items_text(chosen), &format_count(DRAGGED_AT_ONCE as u64)],
                     ),
                     true,
                 );
@@ -1049,7 +1060,7 @@ impl AnythingApp {
                     .collect();
                 let paths: Vec<String> = items.iter().map(|item| item.path.clone()).collect();
                 if paths.is_empty() {
-                    self.toast("The file no longer exists", true);
+                    self.toast(t("The file no longer exists"), true);
                 } else {
                     match self.dragout.start(frame, ctx, &paths) {
                         Ok(()) => self.dragged = items,
@@ -1103,18 +1114,19 @@ impl AnythingApp {
             engine.paths_changed(outcome.moved.iter().map(std::path::PathBuf::from).collect());
             Some(
                 match (outcome.moved.len(), outcome.failed, outcome.reason) {
-                    (moved, 0, _) => Ok(format!(
+                    (moved, 0, _) => Ok(tf(
                         "{} moved to {}",
-                        items_text(moved),
-                        platform::TRASH
+                        &[&items_text(moved), t(platform::TRASH)],
                     )),
                     (0, 1, Some(reason)) => Err(reason),
-                    (moved, failed, reason) => Err(format!(
+                    (moved, failed, reason) => Err(tf(
                         "{} moved to {}, {} not. {}",
-                        items_text(moved),
-                        platform::TRASH,
-                        format_count(failed as u64),
-                        reason.unwrap_or_default()
+                        &[
+                            &items_text(moved),
+                            t(platform::TRASH),
+                            &format_count(failed as u64),
+                            &reason.unwrap_or_default(),
+                        ],
                     )),
                 },
             )
@@ -1136,9 +1148,9 @@ impl AnythingApp {
         let engine = self.engine.clone();
         self.launch_reporting(move || {
             Some(match engine.exclude_folder(&folder) {
-                Ok(folder) => Ok(format!(
+                Ok(folder) => Ok(tf(
                     "{} is left out of the index",
-                    crate::results::shorten_home(&folder)
+                    &[&crate::results::shorten_home(&folder)],
                 )),
                 Err(e) => Err(e.to_string()),
             })
@@ -1393,31 +1405,33 @@ impl AnythingApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let side = ui.spacing().interact_size.y;
                 if icons::symbol_button(ui, Symbol::Gear, side, true)
-                    .on_hover_text(format!("Settings ({}+,)", platform::CMD))
+                    .on_hover_text(tf("Settings ({}+,)", &[platform::CMD]))
                     .clicked()
                 {
                     self.settings.open(&self.engine, &self.desktop);
                 }
-                ui.toggle_value(&mut self.state.show_preview, "Preview")
-                    .on_hover_text(format!("Show the preview pane ({}+P)", platform::CMD));
+                ui.toggle_value(&mut self.state.show_preview, t("Preview"))
+                    .on_hover_text(tf("Show the preview pane ({}+P)", &[platform::CMD]));
                 ui.separator();
                 changed |= ui
                     .toggle_value(&mut self.state.regex, ".*")
-                    .on_hover_text("Regular expression")
+                    .on_hover_text(t("Regular expression"))
                     .changed();
                 changed |= ui
                     .toggle_value(&mut self.state.whole_word, "\u{201C}ab\u{201D}")
-                    .on_hover_text("Whole words only (otherwise words match by their beginning)")
+                    .on_hover_text(t(
+                        "Whole words only (otherwise words match by their beginning)",
+                    ))
                     .changed();
                 changed |= ui
                     .toggle_value(&mut self.state.match_case, "Aa")
-                    .on_hover_text("Match case")
+                    .on_hover_text(t("Match case"))
                     .changed();
                 ui.separator();
                 for (value, label, hint) in [
-                    (2u8, "Contents", "Search the text inside files only"),
-                    (1u8, "Names", "Search file names and paths only"),
-                    (0u8, "All", "Search names and contents"),
+                    (2u8, t("Contents"), t("Search the text inside files only")),
+                    (1u8, t("Names"), t("Search file names and paths only")),
+                    (0u8, t("All"), t("Search names and contents")),
                 ] {
                     changed |= ui
                         .selectable_value(&mut self.state.mode, value, label)
@@ -1428,7 +1442,7 @@ impl AnythingApp {
                 changed |= self.filter_list(ui, palette);
                 if !self.query.is_empty()
                     && icons::symbol_button(ui, Symbol::Close, side - 4.0, false)
-                        .on_hover_text("Clear (Esc)")
+                        .on_hover_text(t("Clear (Esc)"))
                         .clicked()
                 {
                     self.query.clear();
@@ -1447,9 +1461,9 @@ impl AnythingApp {
                         .on_hover_text(format!(
                             "{} ({}+D)",
                             if saved {
-                                "No longer keep this search"
+                                t("No longer keep this search")
                             } else {
-                                "Keep this search"
+                                t("Keep this search")
                             },
                             platform::CMD
                         ))
@@ -1461,7 +1475,7 @@ impl AnythingApp {
                 }
                 if !recall::List::lines(&self.searches, remember).is_empty()
                     && icons::symbol_button(ui, Symbol::Clock, side - 4.0, false)
-                        .on_hover_text("Recent and saved searches (Up, or Alt+Down)")
+                        .on_hover_text(t("Recent and saved searches (Up, or Alt+Down)"))
                         .clicked()
                 {
                     if self.recall.is_open() {
@@ -1474,7 +1488,7 @@ impl AnythingApp {
                 let id = egui::Id::unique(SEARCH_BOX);
                 let edit = TextEdit::singleline(&mut self.query)
                     .id(id)
-                    .hint_text("Search file names and contents…")
+                    .hint_text(t("Search file names and contents…"))
                     .font(FontId::proportional(16.0))
                     .margin(egui::Margin::symmetric(10, 7))
                     .desired_width(f32::INFINITY);
@@ -1532,7 +1546,7 @@ impl AnythingApp {
                 }
                 RichText::new(name).color(on.stroke.color)
             }
-            None => RichText::new(NO_FILTER),
+            None => RichText::new(t(NO_FILTER)),
         };
         let dim = egui::TextFormat {
             font_id: FontId::monospace(11.5),
@@ -1549,8 +1563,8 @@ impl AnythingApp {
                 *ui.visuals_mut() = usual.clone();
                 ui.set_min_width(190.0);
                 if ui
-                    .selectable_label(chosen.is_none(), NO_FILTER)
-                    .on_hover_text("Search all files and folders")
+                    .selectable_label(chosen.is_none(), t(NO_FILTER))
+                    .on_hover_text(t("Search all files and folders"))
                     .clicked()
                 {
                     choose = Some(String::new());
@@ -1587,8 +1601,8 @@ impl AnythingApp {
                 }
                 ui.separator();
                 if ui
-                    .selectable_label(false, "Edit filters\u{2026}")
-                    .on_hover_text("Change these filters, or add your own")
+                    .selectable_label(false, t("Edit filters\u{2026}"))
+                    .on_hover_text(t("Change these filters, or add your own"))
                     .clicked()
                 {
                     edit = true;
@@ -1597,11 +1611,11 @@ impl AnythingApp {
             .response;
         *ui.visuals_mut() = usual;
         response.on_hover_text(match self.filter() {
-            Some(filter) => format!(
+            Some(filter) => tf(
                 "The filter \u{201C}{}\u{201D} is on: {}",
-                filter.name, filter.search
+                &[&filter.name, &filter.search],
             ),
-            None => "Narrow the search down to a kind of file, or to a folder".to_string(),
+            None => t("Narrow the search down to a kind of file, or to a folder").to_string(),
         });
         if edit {
             self.settings.open_filters(&self.engine, &self.desktop);
@@ -1636,31 +1650,34 @@ impl AnythingApp {
                 ));
             } else if slow {
                 ui.spinner();
-                ui.label(small("Searching…", palette.dim));
+                ui.label(small(t("Searching…"), palette.dim));
             } else if let Some(error) = &self.last_error {
                 ui.label(small(error, palette.error));
             } else if let Some(set) = self.results.set() {
                 let results = &set.results;
-                let mut text = format!(
-                    "{} {}",
-                    format_count(results.hits.len() as u64),
+                let mut text = tf(
                     if results.hits.len() == 1 {
-                        "result"
+                        "{} result"
                     } else {
-                        "results"
+                        "{} results"
                     },
+                    &[&format_count(results.hits.len() as u64)],
                 );
                 if self.results.selected_count() > 1 {
-                    text.push_str(&format!(
-                        "  \u{B7}  {} selected",
-                        format_count(self.results.selected_count() as u64)
+                    text.push_str("  \u{B7}  ");
+                    text.push_str(&tf(
+                        "{} selected",
+                        &[&format_count(self.results.selected_count() as u64)],
                     ));
                 }
                 if results.content_hits > 0 && !set.request.text.trim().is_empty() {
-                    text.push_str(&format!(
-                        "  ·  {} by name, {} by content",
-                        format_count(results.name_hits as u64),
-                        format_count(results.content_hits as u64),
+                    text.push_str("  ·  ");
+                    text.push_str(&tf(
+                        "{} by name, {} by content",
+                        &[
+                            &format_count(results.name_hits as u64),
+                            &format_count(results.content_hits as u64),
+                        ],
                     ));
                 }
                 text.push_str(&format!(
@@ -1677,7 +1694,7 @@ impl AnythingApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if status.read_only {
                     ui.label(small(
-                        "Read-only: another Anything keeps the index up to date",
+                        t("Read-only: another Anything keeps the index up to date"),
                         palette.warning,
                     ));
                     return;
@@ -1686,21 +1703,21 @@ impl AnythingApp {
                 if let Some(root) = &status.scanning {
                     ui.spinner();
                     let what = if status.scanning_cloud {
-                        "Listing cloud folders in"
+                        t("Listing cloud folders in")
                     } else {
-                        "Scanning"
+                        t("Scanning")
                     };
                     let label = ui.label(small(
                         &format!(
-                            "{what} {root}  ·  {} entries",
-                            format_count(status.scanned_entries)
+                            "{what} {root}  ·  {}",
+                            tf("{} entries", &[&format_count(status.scanned_entries)]),
                         ),
                         palette.dim,
                     ));
                     if status.scanning_cloud {
-                        label.on_hover_text(
+                        label.on_hover_text(t(
                             "Everything on this computer is listed already. A cloud drive                              that is mounted answers one folder at a time, over the network,                              so listing it takes as long as the drive takes; its files join                              the results as they are listed.",
-                        );
+                        ));
                     }
                 } else if status.content_pending > 0 {
                     let done = total - status.content_pending;
@@ -1709,10 +1726,9 @@ impl AnythingApp {
                             .desired_width(120.0)
                             .desired_height(8.0),
                     );
-                    let mut text = format!(
+                    let mut text = tf(
                         "Reading contents  {} / {}",
-                        format_count(done as u64),
-                        format_count(total as u64)
+                        &[&format_count(done as u64), &format_count(total as u64)],
                     );
                     if let Some(file) = &status.current_file {
                         let mut name: String = file.chars().take(40).collect();
@@ -1725,7 +1741,7 @@ impl AnythingApp {
                 } else if status.ocr.reading {
                     // Everything else is done; scans are read on the side.
                     ui.spinner();
-                    let mut text = String::from("Reading scans");
+                    let mut text = String::from(t("Reading scans"));
                     if let Some((file, page, pages)) = &status.ocr.current {
                         let mut name: String = file.chars().take(36).collect();
                         if name.len() < file.len() {
@@ -1733,25 +1749,32 @@ impl AnythingApp {
                         }
                         text.push_str(&format!("  ·  {name}"));
                         if *pages > 1 {
-                            text.push_str(&format!(" (page {page} of {pages})"));
+                            text.push_str(&format!(
+                                " ({})",
+                                tf(
+                                    "page {} of {}",
+                                    &[&page.to_string(), &pages.to_string()],
+                                ),
+                            ));
                         }
                     }
                     if status.ocr.waiting > 0 {
-                        text.push_str(&format!(
-                            "  ·  {} to go",
-                            format_count(status.ocr.waiting as u64)
+                        text.push_str("  ·  ");
+                        text.push_str(&tf(
+                            "{} to go",
+                            &[&format_count(status.ocr.waiting as u64)],
                         ));
                     }
-                    ui.label(small(&text, palette.dim)).on_hover_text(
+                    ui.label(small(&text, palette.dim)).on_hover_text(t(
                         "Text recognition reads scanned documents and pictures in the \
                          background, the newest first. Everything else can be searched \
                          meanwhile, and scans join the results as they are read.",
-                    );
+                    ));
                 } else if status.online.reading {
                     // What is on the computer is done; what is kept online
                     // is fetched on the side.
                     ui.spinner();
-                    let mut text = String::from("Reading files kept online");
+                    let mut text = String::from(t("Reading files kept online"));
                     if let Some(file) = &status.online.current {
                         let mut name: String = file.chars().take(36).collect();
                         if name.len() < file.len() {
@@ -1762,31 +1785,32 @@ impl AnythingApp {
                     let to_go = (status.online.unread + status.online.scans)
                         .saturating_sub(status.online.too_large);
                     if to_go > 0 {
-                        text.push_str(&format!("  ·  {} to go", format_count(to_go as u64)));
+                        text.push_str("  ·  ");
+                        text.push_str(&tf("{} to go", &[&format_count(to_go as u64)]));
                     }
-                    ui.label(small(&text, palette.dim)).on_hover_text(
+                    ui.label(small(&text, palette.dim)).on_hover_text(t(
                         "Files that cloud storage keeps online are fetched one at a time, \
                          read, and given back, the newest first. They take up no space on \
                          this computer afterwards, and join the results as they are read.",
-                    );
+                    ));
                 } else {
                     match status.watch {
                         WatchStatus::Active => {
-                            let hint = "The index follows changes on disk as they happen.";
-                            ui.label(small("live", palette.good)).on_hover_text(hint);
+                            let hint = t("The index follows changes on disk as they happen.");
+                            ui.label(small(t("live"), palette.good)).on_hover_text(hint);
                             icons::status_light(ui, palette.good, true).on_hover_text(hint);
                         }
                         WatchStatus::Limited => {
                             let hint = if status.rescans_automatically {
-                                "The system's limit on watched folders was reached. \
-                                 Changes in some folders are picked up by periodic \
-                                 rescans (or press F5)."
+                                t("The system's limit on watched folders was reached. \
+                                   Changes in some folders are picked up by periodic \
+                                   rescans (or press F5).")
                             } else {
-                                "The system's limit on watched folders was reached. \
-                                 Changes in some folders are picked up when the \
-                                 folders are checked: press F5."
+                                t("The system's limit on watched folders was reached. \
+                                   Changes in some folders are picked up when the \
+                                   folders are checked: press F5.")
                             };
-                            ui.label(small("partly live", palette.warning))
+                            ui.label(small(t("partly live"), palette.warning))
                                 .on_hover_text(hint);
                             icons::status_light(ui, palette.warning, false).on_hover_text(hint);
                         }
@@ -1799,48 +1823,53 @@ impl AnythingApp {
                     {
                         let now = Now::system().unix_secs;
                         ui.label(small(
-                            &format!("\u{B7}  checked {}", ago(now.saturating_sub(checked))),
+                            &format!(
+                                "\u{B7}  {}",
+                                tf("checked {}", &[&ago(now.saturating_sub(checked))]),
+                            ),
                             palette.dim,
                         ))
-                        .on_hover_text(format!(
+                        .on_hover_text(tf(
                             "All folders were last checked for changes on {}. They are \
                              checked when you ask: press F5.\n\nSettings \u{2192} Indexing \
                              has them checked at every start instead.",
-                            format_time(checked.saturating_mul(1_000_000_000))
+                            &[&format_time(checked.saturating_mul(1_000_000_000))],
                         ));
                     }
-                    let mut text = format!("{} files", format_count(status.entries as u64));
+                    let mut text = tf("{} files", &[&format_count(status.entries as u64)]);
                     if status.content_indexed > 0 {
-                        text.push_str(&format!(
-                            "  ·  contents of {} searchable",
-                            format_count(status.content_indexed as u64)
+                        text.push_str("  ·  ");
+                        text.push_str(&tf(
+                            "contents of {} searchable",
+                            &[&format_count(status.content_indexed as u64)],
                         ));
                     }
                     ui.label(small(&text, palette.dim));
                 }
                 if let Some(error) = &status.index_error {
-                    ui.label(small("Cannot write the index", palette.warning))
-                        .on_hover_text(format!(
+                    ui.label(small(t("Cannot write the index"), palette.warning))
+                        .on_hover_text(tf(
                             "The contents of files cannot be saved to the index at the \
-                             moment:\n\n{error}\n\nAnything tries again by itself. If this \
+                             moment:\n\n{}\n\nAnything tries again by itself. If this \
                              stays, another program may be keeping the files of the index \
-                             busy; the log file in the index folder says more."
+                             busy; the log file in the index folder says more.",
+                            &[error],
                         ));
                 }
                 if status.content_failed > 0 {
                     let label = ui
                         .add(
                             egui::Label::new(small(
-                                &format!(
+                                &tf(
                                     "{} without text",
-                                    format_count(status.content_failed as u64)
+                                    &[&format_count(status.content_failed as u64)],
                                 ),
                                 palette.faint,
                             ))
                             .sense(egui::Sense::click()),
                         )
                         .on_hover_text(
-                            "Files from which no text could be read. Click for details.",
+                            t("Files from which no text could be read. Click for details."),
                         );
                     if label.clicked() {
                         self.show_problems = !self.show_problems;
@@ -1850,18 +1879,18 @@ impl AnythingApp {
                     let label = ui
                         .add(
                             egui::Label::new(small(
-                                &format!(
+                                &tf(
                                     "{} scans not read",
-                                    format_count(status.ocr.waiting as u64)
+                                    &[&format_count(status.ocr.waiting as u64)],
                                 ),
                                 palette.warning,
                             ))
                             .sense(egui::Sense::click()),
                         )
-                        .on_hover_text(format!(
+                        .on_hover_text(tf(
                             "Scanned documents and pictures are found by name only: nothing \
                              on this computer can read them yet.\n\n{}\n\nClick for the settings.",
-                            ocr::how_to_get_one()
+                            &[ocr::how_to_get_one()],
                         ));
                     if label.clicked() {
                         self.settings.open_indexing(&self.engine, &self.desktop);
@@ -1870,11 +1899,12 @@ impl AnythingApp {
                 if let Some(problem) = &status.online.problem {
                     let label = ui
                         .add(
-                            egui::Label::new(small("Online files not fetched", palette.warning))
+                            egui::Label::new(small(t("Online files not fetched"), palette.warning))
                                 .sense(egui::Sense::click()),
                         )
                         .on_hover_text(format!(
-                            "{problem}\n\nPress F5 to try again. Click for the settings."
+                            "{problem}\n\n{}",
+                            t("Press F5 to try again. Click for the settings."),
                         ));
                     if label.clicked() {
                         self.settings.open_indexing(&self.engine, &self.desktop);
@@ -1883,29 +1913,32 @@ impl AnythingApp {
                     let label = ui
                         .add(
                             egui::Label::new(small(
-                                &format!(
+                                &tf(
                                     "{} online, by name only",
-                                    format_count(
-                                        (status.online.unread + status.online.scans) as u64
-                                    )
+                                    &[&format_count(
+                                        (status.online.unread + status.online.scans) as u64,
+                                    )],
                                 ),
                                 palette.faint,
                             ))
                             .sense(egui::Sense::click()),
                         )
-                        .on_hover_text(
+                        .on_hover_text(t(
                             "Files that cloud storage keeps online are found by name, not by \
                              what is in them.\n\nAnything can read their contents without \
                              keeping them on this computer: one at a time is fetched, read, \
                              and given back to the cloud. Click for the settings.",
-                        );
+                        ));
                     if label.clicked() {
                         self.settings.open_indexing(&self.engine, &self.desktop);
                     }
                 }
                 if !status.missing_roots.is_empty() {
                     ui.label(small(
-                        &format!("{} folder(s) unavailable", status.missing_roots.len()),
+                        &tf(
+                            "{} folder(s) unavailable",
+                            &[&status.missing_roots.len().to_string()],
+                        ),
                         palette.warning,
                     ))
                     .on_hover_text(status.missing_roots.join("\n"));
@@ -1974,24 +2007,30 @@ impl AnythingApp {
         let (items, heading, yes) = match confirm {
             Confirm::Open(items) => (
                 items,
-                format!("Open {}?", items_text(items.len())),
-                "Open".to_string(),
+                tf("Open {}?", &[&items_text(items.len())]),
+                t("Open").to_string(),
             ),
             Confirm::Trash(items) => (
                 items,
                 match items.as_slice() {
-                    [one] => format!("Move \u{201C}{}\u{201D} to {}?", one.name, platform::TRASH),
-                    _ => format!("Move {} to {}?", items_text(items.len()), platform::TRASH),
+                    [one] => tf(
+                        "Move \u{201C}{}\u{201D} to {}?",
+                        &[&one.name, t(platform::TRASH)],
+                    ),
+                    _ => tf(
+                        "Move {} to {}?",
+                        &[&items_text(items.len()), t(platform::TRASH)],
+                    ),
                 },
-                platform::MOVE_TO_TRASH.to_string(),
+                t(platform::MOVE_TO_TRASH).to_string(),
             ),
             Confirm::Exclude(items) => (
                 items,
                 match items.as_slice() {
-                    [one] => format!("Exclude \u{201C}{}\u{201D} from the index?", one.name),
-                    _ => "Exclude from the index?".to_string(),
+                    [one] => tf("Exclude \u{201C}{}\u{201D} from the index?", &[&one.name]),
+                    _ => t("Exclude from the index?").to_string(),
                 },
-                "Exclude".to_string(),
+                t("Exclude").to_string(),
             ),
         };
         let is_trash = matches!(confirm, Confirm::Trash(_));
@@ -2012,9 +2051,9 @@ impl AnythingApp {
                 }
                 if items.len() > SHOWN {
                     ui.label(
-                        RichText::new(format!(
+                        RichText::new(tf(
                             "\u{2026} and {} more",
-                            format_count((items.len() - SHOWN) as u64)
+                            &[&format_count((items.len() - SHOWN) as u64)],
                         ))
                         .color(palette.faint),
                     );
@@ -2031,25 +2070,29 @@ impl AnythingApp {
                 let folders = items.iter().filter(|item| item.is_dir).count();
                 if folders > 0 {
                     ui.label(if folders == 1 && items.len() == 1 {
-                        "The folder goes with everything in it."
+                        t("The folder goes with everything in it.")
                     } else {
-                        "Folders go with everything in them."
+                        t("Folders go with everything in them.")
                     });
                 }
                 ui.label(small(
-                    &format!("You can put them back from {}.", platform::TRASH),
+                    &tf("You can put them back from {}.", &[t(platform::TRASH)]),
                     palette.faint,
                 ));
             } else if is_exclude {
-                ui.label("Nothing in this folder is indexed or found from then on.");
+                ui.label(t(
+                    "Nothing in this folder is indexed or found from then on.",
+                ));
                 ui.label(small(
-                    "The files stay where they are. Settings \u{2192} Folders has the \
-                     list of excluded folders, to index one again.",
+                    t(
+                        "The files stay where they are. Settings \u{2192} Folders has the \
+                       list of excluded folders, to index one again.",
+                    ),
                     palette.faint,
                 ));
             } else {
                 ui.label(small(
-                    "Each opens in the program for its kind of file.",
+                    t("Each opens in the program for its kind of file."),
                     palette.faint,
                 ));
             }
@@ -2060,7 +2103,7 @@ impl AnythingApp {
                     if ui.button(&yes).clicked() {
                         answer = Some(true);
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(t("Cancel")).clicked() {
                         answer = Some(false);
                     }
                 });
@@ -2092,20 +2135,20 @@ impl AnythingApp {
                     ui.spinner();
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Building the index…")
+                        RichText::new(t("Building the index…"))
                             .size(16.0)
                             .color(palette.dim),
                     );
                 } else {
                     ui.label(
-                        RichText::new("The index is empty")
+                        RichText::new(t("The index is empty"))
                             .size(16.0)
                             .color(palette.dim),
                     );
                 }
                 return;
             }
-            ui.label(RichText::new("No results").size(18.0).strong());
+            ui.label(RichText::new(t("No results")).size(18.0).strong());
             ui.add_space(4.0);
             let mut hints: Vec<&str> = Vec::new();
             let mut everything = false;
@@ -2115,10 +2158,10 @@ impl AnythingApp {
                 ui.horizontal(|ui| {
                     // Centred as the lines around it are.
                     let text = match &name {
-                        Some(name) => format!("The filter \u{201C}{name}\u{201D} is on."),
-                        None => "A filter is on.".to_string(),
+                        Some(name) => tf("The filter \u{201C}{}\u{201D} is on.", &[name]),
+                        None => t("A filter is on.").to_string(),
                     };
-                    let button = "Search everything";
+                    let button = t("Search everything");
                     let font = egui::TextStyle::Body.resolve(ui.style());
                     let width = |text: &str| {
                         ui.painter()
@@ -2146,22 +2189,26 @@ impl AnythingApp {
                 let on_the_side =
                     self.status.scanning.is_none() && self.status.content_pending == 0;
                 hints.push(if on_the_side && self.status.ocr.reading {
-                    "Scanned documents are still being read — more may appear."
+                    t("Scanned documents are still being read — more may appear.")
                 } else if on_the_side && self.status.online.reading {
-                    "Files that are kept online are still being read — more may appear."
+                    t("Files that are kept online are still being read — more may appear.")
                 } else {
-                    "Indexing is still in progress — more files will appear."
+                    t("Indexing is still in progress — more files will appear.")
                 });
             }
             match self.state.mode {
-                1 => {
-                    hints.push("Only names are searched. Switch to All to search inside files too.")
-                }
-                2 => hints.push("Only contents are searched. Switch to All to search names too."),
+                1 => hints.push(t(
+                    "Only names are searched. Switch to All to search inside files too.",
+                )),
+                2 => hints.push(t(
+                    "Only contents are searched. Switch to All to search names too.",
+                )),
                 _ => {}
             }
             if self.state.whole_word || self.state.match_case || self.state.regex {
-                hints.push("Match case, whole words or regular expression is switched on.");
+                hints.push(t(
+                    "Match case, whole words or regular expression is switched on.",
+                ));
             }
             // What the search cannot mean is why it finds nothing: here,
             // where one looks, and not only in the status bar.
@@ -2170,7 +2217,7 @@ impl AnythingApp {
                 ui.label(RichText::new(warning).color(palette.warning));
             }
             if hints.is_empty() && !filtered && warnings.is_empty() {
-                hints.push("Try fewer or shorter words.");
+                hints.push(t("Try fewer or shorter words."));
             }
             for hint in hints {
                 ui.label(RichText::new(hint).color(palette.dim));
@@ -2183,18 +2230,18 @@ impl AnythingApp {
             return;
         }
         let mut open = true;
-        egui::Window::new("Files without text")
+        egui::Window::new(t("Files without text"))
             .open(&mut open)
             .default_size([620.0, 360.0])
             .collapsible(false)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new(
+                    RichText::new(t(
                         "These files are found by name only: no text could be read from them. \
                          Typical reasons are password protection, damaged files and scans \
                          without legible writing. Pages that text recognition could not \
                          read are listed here too.",
-                    )
+                    ))
                     .color(palette.dim),
                 );
                 ui.add_space(4.0);
@@ -2203,7 +2250,7 @@ impl AnythingApp {
                     .show(ui, |ui| {
                         if self.status.recent_errors.is_empty() {
                             ui.label(
-                                RichText::new("No details recorded in this session.")
+                                RichText::new(t("No details recorded in this session."))
                                     .color(palette.faint),
                             );
                         }
@@ -2227,12 +2274,12 @@ impl AnythingApp {
         let modal = egui::Modal::new(egui::Id::unique("closing")).frame(frame);
         let response = modal.show(ctx, |ui| {
             ui.set_width(440.0_f32.min(ctx.content_rect().width() - 72.0));
-            ui.heading("Keep Anything running?");
+            ui.heading(t("Keep Anything running?"));
             ui.add_space(6.0);
-            ui.label(
+            ui.label(t(
                 "Running in the background, Anything keeps its index up to date \
                  and is there the moment you need it.",
-            );
+            ));
             ui.add_space(6.0);
             for line in self.ways_back() {
                 ui.label(RichText::new(line).color(palette.dim));
@@ -2242,22 +2289,22 @@ impl AnythingApp {
                 ui.add_space(8.0);
                 ui.checkbox(
                     &mut self.closing_start_at_login,
-                    "Also start Anything when I sign in",
+                    t("Also start Anything when I sign in"),
                 );
             }
             ui.add_space(10.0);
             ui.label(small(
-                "You can change this in the settings at any time.",
+                t("You can change this in the settings at any time."),
                 palette.faint,
             ));
             ui.add_space(8.0);
             ui.separator();
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Keep running").clicked() {
+                    if ui.button(t("Keep running")).clicked() {
                         answer = Some(true);
                     }
-                    if ui.button("Quit").clicked() {
+                    if ui.button(t("Quit")).clicked() {
                         answer = Some(false);
                     }
                 });
@@ -2294,17 +2341,20 @@ impl AnythingApp {
         let mut ways = Vec::new();
         let hotkey = self.desktop.hotkey_state();
         if let crate::desktop::HotkeyState::Active(hotkey) = &hotkey {
-            ways.push(format!("Press {hotkey} to bring the window back."));
+            ways.push(tf(
+                "Press {} to bring the window back.",
+                &[&hotkey.to_string()],
+            ));
         }
         if self.desktop.tray_visible() {
             ways.push(if cfg!(target_os = "macos") {
-                "Click the Anything icon in the menu bar, or the one in the Dock.".to_string()
+                t("Click the Anything icon in the menu bar, or the one in the Dock.").to_string()
             } else {
-                "Click the Anything icon in the notification area.".to_string()
+                t("Click the Anything icon in the notification area.").to_string()
             });
         }
         if !matches!(hotkey, crate::desktop::HotkeyState::Active(_)) {
-            ways.push("Start Anything again, as you did the first time.".to_string());
+            ways.push(t("Start Anything again, as you did the first time.").to_string());
         }
         ways.iter()
             .enumerate()
@@ -2312,7 +2362,10 @@ impl AnythingApp {
                 let way = match i {
                     0 => way.clone(),
                     // "Or click …"
-                    _ => format!("Or {}{}", way[..1].to_lowercase(), &way[1..]),
+                    _ => tf(
+                        "Or {}",
+                        &[&format!("{}{}", way[..1].to_lowercase(), &way[1..])],
+                    ),
                 };
                 format!("\u{2022}  {way}")
             })
@@ -2357,13 +2410,13 @@ fn suggestion_notice(ui: &mut Ui, suggestion: &Suggestion, palette: &Palette) ->
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space(6.0);
-        ui.label(RichText::new("Did you mean ").color(palette.dim));
+        ui.label(RichText::new(t("Did you mean ")).color(palette.dim));
         let link = RichText::new(&suggestion.text)
             .strong()
             .color(ui.visuals().hyperlink_color);
         clicked = ui
             .link(link)
-            .on_hover_text("Search for this instead")
+            .on_hover_text(t("Search for this instead"))
             .clicked();
         ui.label(RichText::new("?").color(palette.dim));
         ui.label(small(
@@ -2396,16 +2449,16 @@ fn corrections_notice(ui: &mut Ui, corrections: &[Correction], palette: &Palette
         ui.add_space(6.0);
         for (i, correction) in corrections.iter().enumerate() {
             ui.label(plain(if i == 0 {
-                "Nothing found for "
+                t("Nothing found for ")
             } else {
-                " and for "
+                t(" and for ")
             }));
             ui.label(word(&correction.typed));
-            ui.label(plain(" \u{2014} showing "));
+            ui.label(plain(t(" \u{2014} showing ")));
             for (j, used) in correction.used.iter().enumerate() {
                 if j > 0 {
                     ui.label(plain(if j + 1 == correction.used.len() {
-                        " and "
+                        t(" and ")
                     } else {
                         ", "
                     }));
@@ -2414,11 +2467,11 @@ fn corrections_notice(ui: &mut Ui, corrections: &[Correction], palette: &Palette
             }
         }
         ui.label(plain(".  "));
-        ui.label(small("Why?", palette.faint)).on_hover_text(
+        ui.label(small(t("Why?"), palette.faint)).on_hover_text(t(
             "The search found nothing as typed, so similar words that do occur were \
              tried instead. Put a word in quotes to search for exactly that word, or \
              switch this off in the settings.",
-        );
+        ));
     });
     ui.add_space(2.0);
     ui.separator();
@@ -2431,9 +2484,9 @@ type Report = Result<String, String>;
 /// "3 items", "1 item".
 fn items_text(count: usize) -> String {
     if count == 1 {
-        "1 item".to_string()
+        t("1 item").to_string()
     } else {
-        format!("{} items", format_count(count as u64))
+        tf("{} items", &[&format_count(count as u64)])
     }
 }
 
@@ -2455,19 +2508,14 @@ fn ago(secs: i64) -> String {
     const MINUTE: i64 = 60;
     const HOUR: i64 = 60 * MINUTE;
     const DAY: i64 = 24 * HOUR;
-    let count = |n: i64, one: &str, many: &str| {
-        if n == 1 {
-            format!("{n} {one} ago")
-        } else {
-            format!("{n} {many} ago")
-        }
-    };
+    let count =
+        |n: i64, one: &str, many: &str| tf(if n == 1 { one } else { many }, &[&n.to_string()]);
     match secs {
         // A clock that was set back, too.
-        i64::MIN..MINUTE => "just now".to_string(),
-        MINUTE..HOUR => count(secs / MINUTE, "minute", "minutes"),
-        HOUR..DAY => count(secs / HOUR, "hour", "hours"),
-        _ => count(secs / DAY, "day", "days"),
+        i64::MIN..MINUTE => t("just now").to_string(),
+        MINUTE..HOUR => count(secs / MINUTE, "{} minute ago", "{} minutes ago"),
+        HOUR..DAY => count(secs / HOUR, "{} hour ago", "{} hours ago"),
+        _ => count(secs / DAY, "{} day ago", "{} days ago"),
     }
 }
 
@@ -2601,7 +2649,7 @@ impl eframe::App for AnythingApp {
                                     PreviewAction::CopyPath => {
                                         if let Some(item) = self.item_of_row(row) {
                                             ctx.copy_text(item.path);
-                                            self.toast("Path copied", false);
+                                            self.toast(t("Path copied"), false);
                                         }
                                     }
                                 }
@@ -2641,7 +2689,7 @@ impl eframe::App for AnythingApp {
             if !self.state.favor_used {
                 self.forget_uses();
             }
-            self.toast("Settings saved", false);
+            self.toast(t("Settings saved"), false);
         }
         if let Some(filters) = self.settings.take_filters() {
             self.set_filters(filters);

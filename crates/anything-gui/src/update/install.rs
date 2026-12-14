@@ -29,6 +29,7 @@ use std::process::{Command, Stdio};
 
 use super::feed::{Kind, Version};
 use crate::appimage::Image;
+use crate::i18n::tf;
 
 /// How this copy of the program came to be where it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -275,15 +276,24 @@ pub fn run_setup(setup: &Path, restart_args: &[String]) -> Result<(), String> {
         .stderr(Stdio::null())
         .spawn()
         .map(drop)
-        .map_err(|e| format!("the setup program could not be started ({e})"))
+        .map_err(|e| {
+            tf(
+                "the setup program could not be started ({})",
+                &[&e.to_string()],
+            )
+        })
 }
 
 /// Unpack the archive of a release into an empty folder, without the one
 /// folder that everything in it is in.
 pub fn unpack(archive: &Path, into: &Path) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(into);
-    std::fs::create_dir_all(into)
-        .map_err(|e| format!("{} could not be made ({e})", into.display()))?;
+    std::fs::create_dir_all(into).map_err(|e| {
+        tf(
+            "{} could not be made ({})",
+            &[&into.display().to_string(), &e.to_string()],
+        )
+    })?;
     let output = Command::new("tar")
         .arg("-xzf")
         .arg(archive)
@@ -292,12 +302,12 @@ pub fn unpack(archive: &Path, into: &Path) -> Result<(), String> {
         .args(["--strip-components=1", "--no-same-owner"])
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("tar could not be run ({e})"))?;
+        .map_err(|e| tf("tar could not be run ({})", &[&e.to_string()]))?;
     if !output.status.success() {
         let said = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
+        return Err(tf(
             "the download could not be unpacked ({})",
-            said.lines().next().unwrap_or("tar failed")
+            &[said.lines().next().unwrap_or("tar failed")],
         ));
     }
     Ok(())
@@ -308,7 +318,7 @@ pub fn unpack(archive: &Path, into: &Path) -> Result<(), String> {
 pub fn check_unpacked(folder: &Path, version: Version) -> Result<(), String> {
     for name in ["anything", "anything-cli", "install.sh"] {
         if !folder.join(name).is_file() {
-            return Err(format!("the download has no {name}"));
+            return Err(tf("the download has no {}", &[name]));
         }
     }
     says_version(&folder.join("anything"), version, &[])
@@ -320,7 +330,7 @@ pub fn check_unpacked_bundle(folder: &Path, version: Version) -> Result<(), Stri
     let contents = folder.join(BUNDLE).join("Contents");
     for name in ["Info.plist", "MacOS/anything", "MacOS/anything-cli"] {
         if !contents.join(name).is_file() {
-            return Err(format!("the download has no {BUNDLE}/Contents/{name}"));
+            return Err(tf("the download has no {}/Contents/{}", &[BUNDLE, name]));
         }
     }
     says_version(&contents.join("MacOS/anything"), version, &[])
@@ -345,7 +355,7 @@ pub fn staged_image(image: &Path) -> Option<PathBuf> {
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn stage_image(file: &Path, image: &Image, version: Version) -> Result<PathBuf, String> {
     if !is_appimage(file) {
-        return Err("the download is not an AppImage".to_string());
+        return Err(crate::i18n::t("the download is not an AppImage").to_string());
     }
     stage_program(file, image, version)
 }
@@ -355,7 +365,8 @@ pub fn stage_image(file: &Path, image: &Image, version: Version) -> Result<PathB
 fn stage_program(file: &Path, image: &Image, version: Version) -> Result<PathBuf, String> {
     use std::os::unix::fs::PermissionsExt;
 
-    let staged = staged_image(&image.path).ok_or("the image has no name")?;
+    let staged =
+        staged_image(&image.path).ok_or_else(|| crate::i18n::t("the image has no name"))?;
     let stage = || -> std::io::Result<()> {
         // Not through a link that somebody left under that name.
         let _ = std::fs::remove_file(&staged);
@@ -368,9 +379,9 @@ fn stage_program(file: &Path, image: &Image, version: Version) -> Result<PathBuf
     };
     let checked = stage()
         .map_err(|e| {
-            format!(
-                "the new version could not be put next to {} ({e})",
-                image.path.display()
+            tf(
+                "the new version could not be put next to {} ({})",
+                &[&image.path.display().to_string(), &e.to_string()],
             )
         })
         .and_then(|()| says_version(&staged, version, &image_environment(image)));
@@ -417,12 +428,13 @@ fn says_version(
         .envs(environment.iter().copied())
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("the new version does not start ({e})"))?;
+        .map_err(|e| tf("the new version does not start ({})", &[&e.to_string()]))?;
     let said = String::from_utf8_lossy(&output.stdout);
     let said = said.trim();
     if !output.status.success() || said != format!("anything {version}") {
-        return Err(format!(
-            "the new version does not say that it is version {version}"
+        return Err(tf(
+            "the new version does not say that it is version {}",
+            &[&version.to_string()],
         ));
     }
     Ok(())
@@ -619,10 +631,12 @@ fn run_script(
             Ok(())
         });
     }
-    command
-        .spawn()
-        .map(drop)
-        .map_err(|e| format!("the installation could not be started ({e})"))
+    command.spawn().map(drop).map_err(|e| {
+        tf(
+            "the installation could not be started ({})",
+            &[&e.to_string()],
+        )
+    })
 }
 
 #[cfg(not(unix))]
@@ -634,7 +648,7 @@ fn run_script(
     _restart_args: &[String],
     _environment: &[(&str, &str)],
 ) -> Result<(), String> {
-    Err("not on this system".to_string())
+    Err(crate::i18n::t("not on this system").to_string())
 }
 
 #[cfg(test)]

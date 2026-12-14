@@ -8,6 +8,7 @@ mod desktop;
 mod dragout;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod fileclip;
+mod i18n;
 mod icons;
 mod openpage;
 mod openwith;

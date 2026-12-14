@@ -5,6 +5,8 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
+use crate::i18n::t;
+
 use serde::{Deserialize, Serialize};
 
 /// What one instance asks of another.
@@ -135,7 +137,7 @@ pub fn send(endpoint: &Endpoint, message: &Message) -> io::Result<()> {
     if answer.trim() == "ok" {
         Ok(())
     } else {
-        Err(io::Error::other("the running Anything did not answer"))
+        Err(io::Error::other(t("the running Anything did not answer")))
     }
 }
 

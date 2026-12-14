@@ -22,6 +22,8 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{ns_string, NSNotificationCenter, NSString};
 
+use crate::i18n::t;
+
 use super::hotkey::Hotkey;
 use super::{Command, Desktop, HotkeyState};
 
@@ -140,7 +142,7 @@ fn main_menu(mtm: MainThreadMarker, app: &NSApplication, handler: &Handler) {
     let program = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Anything"));
     program.addItem(&menu_item(
         mtm,
-        "About Anything",
+        t("About Anything"),
         sel!(orderFrontStandardAboutPanel:),
         "",
         None,
@@ -148,20 +150,26 @@ fn main_menu(mtm: MainThreadMarker, app: &NSApplication, handler: &Handler) {
     program.addItem(&NSMenuItem::separatorItem(mtm));
     program.addItem(&menu_item(
         mtm,
-        "Settings\u{2026}",
+        t("Settings\u{2026}"),
         sel!(showSettings:),
         ",",
         Some(handler),
     ));
     program.addItem(&NSMenuItem::separatorItem(mtm));
-    program.addItem(&menu_item(mtm, "Hide Anything", sel!(hide:), "h", None));
-    let others = menu_item(mtm, "Hide Others", sel!(hideOtherApplications:), "h", None);
+    program.addItem(&menu_item(mtm, t("Hide Anything"), sel!(hide:), "h", None));
+    let others = menu_item(
+        mtm,
+        t("Hide Others"),
+        sel!(hideOtherApplications:),
+        "h",
+        None,
+    );
     others
         .setKeyEquivalentModifierMask(NSEventModifierFlags::Option | NSEventModifierFlags::Command);
     program.addItem(&others);
     program.addItem(&menu_item(
         mtm,
-        "Show All",
+        t("Show All"),
         sel!(unhideAllApplications:),
         "",
         None,
@@ -169,7 +177,7 @@ fn main_menu(mtm: MainThreadMarker, app: &NSApplication, handler: &Handler) {
     program.addItem(&NSMenuItem::separatorItem(mtm));
     program.addItem(&menu_item(
         mtm,
-        "Quit Anything",
+        t("Quit Anything"),
         sel!(quitAnything:),
         "q",
         Some(handler),
@@ -180,16 +188,16 @@ fn main_menu(mtm: MainThreadMarker, app: &NSApplication, handler: &Handler) {
 
     // There is no Edit menu on purpose: its shortcuts would be taken away
     // from the window, which copies and pastes by itself.
-    let window = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Window"));
-    window.addItem(&menu_item(mtm, "Close", sel!(performClose:), "w", None));
+    let window = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(t("Window")));
+    window.addItem(&menu_item(mtm, t("Close"), sel!(performClose:), "w", None));
     window.addItem(&menu_item(
         mtm,
-        "Minimize",
+        t("Minimize"),
         sel!(performMiniaturize:),
         "m",
         None,
     ));
-    window.addItem(&menu_item(mtm, "Zoom", sel!(performZoom:), "", None));
+    window.addItem(&menu_item(mtm, t("Zoom"), sel!(performZoom:), "", None));
     let window_item = NSMenuItem::new(mtm);
     window_item.setSubmenu(Some(&window));
     bar.addItem(&window_item);
@@ -227,14 +235,14 @@ fn status_item(mtm: MainThreadMarker, handler: &Handler) -> Option<Retained<NSSt
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Anything"));
     menu.addItem(&menu_item(
         mtm,
-        "Show Anything",
+        t("Show Anything"),
         sel!(showAnything:),
         "",
         Some(handler),
     ));
     menu.addItem(&menu_item(
         mtm,
-        "Settings\u{2026}",
+        t("Settings\u{2026}"),
         sel!(showSettings:),
         "",
         Some(handler),
@@ -242,7 +250,7 @@ fn status_item(mtm: MainThreadMarker, handler: &Handler) -> Option<Retained<NSSt
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&menu_item(
         mtm,
-        "Quit Anything",
+        t("Quit Anything"),
         sel!(quitAnything:),
         "",
         Some(handler),

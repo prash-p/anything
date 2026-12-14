@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 
+use crate::i18n::t;
+
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -241,16 +243,21 @@ fn show_menu(hwnd: HWND, state: &State) {
         if menu.is_null() {
             return;
         }
-        AppendMenuW(menu, MF_STRING, MENU_SHOW, wide("Show Anything").as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            MENU_SHOW,
+            wide(t("Show Anything")).as_ptr(),
+        );
         SetMenuDefaultItem(menu, MENU_SHOW as u32, 0);
         AppendMenuW(
             menu,
             MF_STRING,
             MENU_SETTINGS,
-            wide("Settings\u{2026}").as_ptr(),
+            wide(t("Settings\u{2026}")).as_ptr(),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuW(menu, MF_STRING, MENU_QUIT, wide("Quit").as_ptr());
+        AppendMenuW(menu, MF_STRING, MENU_QUIT, wide(t("Quit")).as_ptr());
         let mut at = POINT { x: 0, y: 0 };
         GetCursorPos(&mut at);
         // Without this the menu does not close when the user clicks away.

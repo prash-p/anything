@@ -7,6 +7,8 @@ use eframe::egui::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::t;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeChoice {
     #[default]
@@ -20,9 +22,9 @@ impl ThemeChoice {
 
     pub fn label(self) -> &'static str {
         match self {
-            ThemeChoice::System => "Follow system",
-            ThemeChoice::Light => "Light",
-            ThemeChoice::Dark => "Dark",
+            ThemeChoice::System => t("Follow system"),
+            ThemeChoice::Light => t("Light"),
+            ThemeChoice::Dark => t("Dark"),
         }
     }
 

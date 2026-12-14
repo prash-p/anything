@@ -99,6 +99,8 @@ fn names_program(command: &str, exe: &Path) -> bool {
 
 #[cfg(windows)]
 mod platform {
+    use crate::i18n::{t, tf};
+
     use std::path::Path;
 
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
@@ -119,9 +121,12 @@ mod platform {
     }
 
     fn failed(what: &str, code: u32) -> String {
-        format!(
-            "Cannot {what}: {}",
-            std::io::Error::from_raw_os_error(code as i32)
+        tf(
+            "Cannot {}: {}",
+            &[
+                what,
+                &std::io::Error::from_raw_os_error(code as i32).to_string(),
+            ],
         )
     }
 
@@ -195,7 +200,7 @@ mod platform {
         if status == ERROR_SUCCESS {
             Ok(handle)
         } else {
-            Err(failed("open the list of start-up programs", status))
+            Err(failed(t("open the list of start-up programs"), status))
         }
     }
 
@@ -238,19 +243,21 @@ mod platform {
         if status == ERROR_SUCCESS {
             Ok(())
         } else {
-            Err(failed("add Anything to the start-up programs", status))
+            Err(failed(t("add Anything to the start-up programs"), status))
         }
     }
 
     pub fn disable() -> Result<(), String> {
         let _ = delete_value(APPROVED_KEY);
         delete_value(RUN_KEY)
-            .map_err(|status| failed("remove Anything from the start-up programs", status))
+            .map_err(|status| failed(t("remove Anything from the start-up programs"), status))
     }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod platform {
+    use crate::i18n::{t, tf};
+
     use std::path::{Path, PathBuf};
 
     /// `~/.config/autostart/anything.desktop`, per the XDG autostart
@@ -294,8 +301,10 @@ mod platform {
     }
 
     pub fn enable(exe: &Path, args: &[String]) -> Result<(), String> {
-        let path = entry_path().ok_or("Cannot find your configuration folder")?;
-        let exe = exe.to_str().ok_or("The program's path is not valid text")?;
+        let path = entry_path().ok_or_else(|| t("Cannot find your configuration folder"))?;
+        let exe = exe
+            .to_str()
+            .ok_or_else(|| t("The program's path is not valid text"))?;
         let mut exec = quote(exe);
         for arg in args {
             exec.push(' ');
@@ -318,7 +327,12 @@ mod platform {
             }
             std::fs::write(&path, entry)
         };
-        write().map_err(|e| format!("Cannot write {}: {e}", path.display()))
+        write().map_err(|e| {
+            tf(
+                "Cannot write {}: {}",
+                &[&path.display().to_string(), &e.to_string()],
+            )
+        })
     }
 
     pub fn disable() -> Result<(), String> {
@@ -328,7 +342,10 @@ mod platform {
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("Cannot remove {}: {e}", path.display())),
+            Err(e) => Err(tf(
+                "Cannot remove {}: {}",
+                &[&path.display().to_string(), &e.to_string()],
+            )),
         }
     }
 }
@@ -412,6 +429,8 @@ mod agent {
 
 #[cfg(target_os = "macos")]
 mod platform {
+    use crate::i18n::{t, tf};
+
     use std::path::{Path, PathBuf};
 
     use super::agent;
@@ -432,14 +451,17 @@ mod platform {
     }
 
     pub fn enable(exe: &Path, args: &[String]) -> Result<(), String> {
-        let path = entry_path().ok_or("Cannot find your home folder")?;
-        let exe = exe.to_str().ok_or("The program's path is not valid text")?;
+        let path = entry_path().ok_or_else(|| t("Cannot find your home folder"))?;
+        let exe = exe
+            .to_str()
+            .ok_or_else(|| t("The program's path is not valid text"))?;
         if exe.contains("/AppTranslocation/") {
             // A downloaded program that was not moved runs from a place
             // that is different every time.
-            return Err(
-                "Move Anything to the Applications folder and start it from there first".into(),
-            );
+            return Err(t(
+                "Move Anything to the Applications folder and start it from there first",
+            )
+            .into());
         }
         let mut words = vec![exe.to_string()];
         words.extend(args.iter().cloned());
@@ -449,7 +471,12 @@ mod platform {
             }
             std::fs::write(&path, agent::write(&words))
         };
-        write().map_err(|e| format!("Cannot write {}: {e}", path.display()))
+        write().map_err(|e| {
+            tf(
+                "Cannot write {}: {}",
+                &[&path.display().to_string(), &e.to_string()],
+            )
+        })
     }
 
     pub fn disable() -> Result<(), String> {
@@ -459,7 +486,10 @@ mod platform {
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("Cannot remove {}: {e}", path.display())),
+            Err(e) => Err(tf(
+                "Cannot remove {}: {}",
+                &[&path.display().to_string(), &e.to_string()],
+            )),
         }
     }
 }

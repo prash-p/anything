@@ -7,6 +7,8 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
+use crate::i18n::{t, tf};
+
 /// The key that makes a shortcut inside the window, as it is called here.
 pub const CMD: &str = if cfg!(target_os = "macos") {
     "Cmd"
@@ -42,11 +44,14 @@ pub const TRASH: &str = if cfg!(windows) {
 /// Open a file or folder with the application registered for it.
 pub fn open_path(path: &str) -> Result<(), String> {
     if !Path::new(path).exists() {
-        return Err(format!("{path} no longer exists"));
+        return Err(tf("{} no longer exists", &[path]));
     }
     open::that_detached(path).map_err(|e| {
         log::warn!("cannot open {path}: {e}");
-        format!("Cannot open {path}. Is a program installed for this kind of file?")
+        tf(
+            "Cannot open {}. Is a program installed for this kind of file?",
+            &[path],
+        )
     })
 }
 
@@ -54,7 +59,7 @@ pub fn open_path(path: &str) -> Result<(), String> {
 pub fn open_link(url: &str) -> Result<(), String> {
     open::that_detached(url).map_err(|e| {
         log::warn!("cannot open {url}: {e}");
-        format!("Cannot open {url}. Is a web browser installed?")
+        tf("Cannot open {}. Is a web browser installed?", &[url])
     })
 }
 
@@ -62,7 +67,7 @@ pub fn open_link(url: &str) -> Result<(), String> {
 /// page; otherwise as [`open_path`] does.
 pub fn open_at_page(path: &str, page: u32) -> Result<(), String> {
     if !Path::new(path).exists() {
-        return Err(format!("{path} no longer exists"));
+        return Err(tf("{} no longer exists", &[path]));
     }
     if page > 1 && crate::openpage::start_at_page(path, page) {
         return Ok(());
@@ -81,7 +86,7 @@ pub fn reveal_path(path: &str) -> Result<(), String> {
             }
             parent = dir.parent();
         }
-        return Err(format!("{path} no longer exists"));
+        return Err(tf("{} no longer exists", &[path]));
     }
     reveal_existing(path)
 }
@@ -89,7 +94,7 @@ pub fn reveal_path(path: &str) -> Result<(), String> {
 fn open_folder(dir: &Path) -> Result<(), String> {
     open::that_detached(dir).map_err(|e| {
         log::warn!("cannot open {}: {e}", dir.display());
-        format!("Cannot open the folder {}", dir.display())
+        tf("Cannot open the folder {}", &[&dir.display().to_string()])
     })
 }
 
@@ -102,7 +107,7 @@ fn reveal_existing(path: &str) -> Result<(), String> {
         .raw_arg(format!("/select,\"{path}\""))
         .spawn()
         .map(|_| ())
-        .map_err(|e| format!("Cannot start Explorer: {e}"))
+        .map_err(|e| tf("Cannot start Explorer: {}", &[&e.to_string()]))
 }
 
 #[cfg(target_os = "macos")]
@@ -164,8 +169,8 @@ pub fn copy_files(paths: &[String]) -> Result<usize, String> {
         .collect();
     if existing.is_empty() {
         return Err(match paths {
-            [one] => format!("{one} no longer exists"),
-            _ => "These files no longer exist".to_string(),
+            [one] => tf("{} no longer exists", &[one]),
+            _ => t("These files no longer exist").to_string(),
         });
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -174,7 +179,7 @@ pub fn copy_files(paths: &[String]) -> Result<usize, String> {
     {
         let failed = |e: arboard::Error| {
             log::warn!("cannot put files on the clipboard: {e}");
-            "Cannot put the files on the clipboard".to_string()
+            t("Cannot put the files on the clipboard").to_string()
         };
         let mut clipboard = arboard::Clipboard::new().map_err(failed)?;
         clipboard.set().file_list(&existing).map_err(failed)?;
@@ -214,7 +219,7 @@ pub fn move_to_trash(paths: &[String]) -> Trashed {
             outcome.failed += 1;
             outcome
                 .reason
-                .get_or_insert_with(|| format!("{path} no longer exists"));
+                .get_or_insert_with(|| tf("{} no longer exists", &[path]));
             continue;
         }
         match trash.delete(path) {
@@ -226,7 +231,7 @@ pub fn move_to_trash(paths: &[String]) -> Trashed {
                 outcome.failed += 1;
                 outcome
                     .reason
-                    .get_or_insert_with(|| format!("Cannot move {path} to {TRASH}"));
+                    .get_or_insert_with(|| tf("Cannot move {} to {}", &[path, t(TRASH)]));
             }
         }
     }
@@ -300,10 +305,10 @@ pub fn suggested_folders() -> Vec<(String, String)> {
         }
     };
     if let Some(dirs) = directories::UserDirs::new() {
-        add("Home folder", Some(dirs.home_dir()));
-        add("Documents", dirs.document_dir());
-        add("Desktop", dirs.desktop_dir());
-        add("Downloads", dirs.download_dir());
+        add(t("Home folder"), Some(dirs.home_dir()));
+        add(t("Documents"), dirs.document_dir());
+        add(t("Desktop"), dirs.desktop_dir());
+        add(t("Downloads"), dirs.download_dir());
     }
     // Cloud storage: on a Mac it is where indexing the home folder does
     // not reach it.

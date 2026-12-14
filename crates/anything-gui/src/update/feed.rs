@@ -24,6 +24,8 @@
 //!
 //! [minisign]: https://jedisct1.github.io/minisign/
 
+use crate::i18n::t;
+
 use std::fmt;
 
 use minisign_verify::{PublicKey, Signature};
@@ -194,7 +196,7 @@ pub fn read_release(
             Signature::decode(signature).map_err(|e| FeedError::Signature(e.to_string()))?;
         // Signatures of the old kind, over the bytes themselves instead of
         // their hash, are not made by the release and not accepted.
-        let mut refused = "there is no key to check it with".to_string();
+        let mut refused = t("there is no key to check it with").to_string();
         let mut accepted = false;
         for key in keys {
             match key.verify(manifest, &signature, false) {

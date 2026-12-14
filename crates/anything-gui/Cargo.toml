@@ -31,10 +31,11 @@ trash = "5.4"
 ureq = { version = "3.5.2", default-features = false, features = ["rustls", "platform-verifier", "win-system-proxy"] }
 
 [target.'cfg(windows)'.dependencies]
-# The notification area icon, the global shortcut, the single-instance pipe
-# and the start-at-login registry entry.
+# The notification area icon, the global shortcut, the single-instance pipe,
+# the start-at-login registry entry and the language Windows is set to.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",

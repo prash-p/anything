@@ -8,6 +8,8 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use crate::i18n::t;
+
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{
@@ -90,7 +92,7 @@ pub fn drag(
     progress: Arc<Progress>,
 ) -> Result<(), String> {
     use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-    let unable = || "Files cannot be dragged out of the window".to_string();
+    let unable = || t("Files cannot be dragged out of the window").to_string();
     let mtm = MainThreadMarker::new().ok_or_else(unable)?;
     let handle = frame.window_handle().map_err(|_| unable())?;
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else {

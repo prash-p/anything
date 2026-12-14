@@ -17,6 +17,7 @@ use eframe::egui::{
 };
 use egui_extras::{Column, TableBuilder};
 
+use crate::i18n::{t, tf};
 use crate::icons::{self, Symbol};
 use crate::openwith::{self, Program};
 use crate::platform;
@@ -463,18 +464,22 @@ impl ResultsView {
 
         table
             .header(HEADER_HEIGHT, |mut header| {
-                for (label, key) in [
-                    ("Name", SortKey::Name),
-                    ("Folder", SortKey::Path),
-                    ("Size", SortKey::Size),
-                    ("Modified", SortKey::Modified),
+                // The English name of the column stays with it: it is what
+                // the column is known by here, and a column that changed
+                // its name with the language would be a different column
+                // to the window, losing what it had.
+                for (name, label, key) in [
+                    ("Name", t("Name"), SortKey::Name),
+                    ("Folder", t("Folder"), SortKey::Path),
+                    ("Size", t("Size"), SortKey::Size),
+                    ("Modified", t("Modified"), SortKey::Modified),
                 ] {
                     header.col(|ui| {
                         // The whole cell is the button.
                         let rect = ui.max_rect();
                         let response = ui
-                            .interact(rect, ui.scope_id().with(("sort", label)), Sense::click())
-                            .on_hover_text(format!("Sort by {}", label.to_lowercase()));
+                            .interact(rect, ui.scope_id().with(("sort", name)), Sense::click())
+                            .on_hover_text(tf("Sort by {}", &[&label.to_lowercase()]));
                         let color = if sort == key {
                             strong_color
                         } else if response.hovered() {
@@ -533,7 +538,7 @@ impl ResultsView {
                                 cell.left() + 4.0,
                                 line_y,
                                 cell.width() - 4.0,
-                                plain_job("(no longer in the index)", &body_font, palette.faint),
+                                plain_job(t("(no longer in the index)"), &body_font, palette.faint),
                             );
                             return;
                         };
@@ -734,7 +739,7 @@ impl ResultsView {
         let command = |key: &str| Some(format!("{}+{key}", platform::CMD));
         let counted = |one: &str| {
             if many {
-                format!("{one} {count} items")
+                tf("{} {} items", &[one, &count.to_string()])
             } else {
                 one.to_string()
             }
@@ -742,20 +747,20 @@ impl ResultsView {
         item(
             ui,
             actions,
-            &counted("Open"),
+            &counted(t("Open")),
             Some("Enter".into()),
             RowAction::Open,
         );
         if let (false, Some(info)) = (many, info) {
             if openwith::LISTS_PROGRAMS {
-                ui.menu_button("Open with", |ui| {
+                ui.menu_button(t("Open with"), |ui| {
                     ui.set_min_width(180.0);
                     match self.programs.for_path(&info.path, ctx) {
                         None => {
-                            ui.weak("Looking for programs\u{2026}");
+                            ui.weak(t("Looking for programs\u{2026}"));
                         }
                         Some([]) => {
-                            ui.weak("No program is known for this kind of file");
+                            ui.weak(t("No program is known for this kind of file"));
                         }
                         Some(programs) => {
                             for program in programs {
@@ -771,7 +776,7 @@ impl ResultsView {
                 item(
                     ui,
                     actions,
-                    "Open with\u{2026}",
+                    t("Open with\u{2026}"),
                     None,
                     RowAction::ChooseProgram,
                 );
@@ -780,7 +785,7 @@ impl ResultsView {
         item(
             ui,
             actions,
-            platform::SHOW_IN_FOLDER,
+            t(platform::SHOW_IN_FOLDER),
             command("Enter"),
             RowAction::Reveal(index),
         );
@@ -788,7 +793,7 @@ impl ResultsView {
         item(
             ui,
             actions,
-            &counted("Copy"),
+            &counted(t("Copy")),
             command("C"),
             RowAction::CopyFiles,
         );
@@ -796,9 +801,9 @@ impl ResultsView {
             ui,
             actions,
             if many {
-                "Copy full paths"
+                t("Copy full paths")
             } else {
-                "Copy full path"
+                t("Copy full path")
             },
             command("Shift+C"),
             RowAction::CopyPaths,
@@ -806,26 +811,33 @@ impl ResultsView {
         item(
             ui,
             actions,
-            if many { "Copy names" } else { "Copy name" },
+            if many {
+                t("Copy names")
+            } else {
+                t("Copy name")
+            },
             None,
             RowAction::CopyNames,
         );
         ui.separator();
         let trash = if many {
-            format!("{} ({count} items)", platform::MOVE_TO_TRASH)
+            tf(
+                "{} ({} items)",
+                &[t(platform::MOVE_TO_TRASH), &count.to_string()],
+            )
         } else {
-            platform::MOVE_TO_TRASH.to_string()
+            t(platform::MOVE_TO_TRASH).to_string()
         };
         item(ui, actions, &trash, None, RowAction::Trash);
         // For a result that should not be one: its folder, out of the
         // index. Offered where it can be done.
         if let (false, Some(info)) = (many, info) {
             let (folder, label) = if info.info.is_dir {
-                (Some(info.path.as_str()), "Exclude this folder\u{2026}")
+                (Some(info.path.as_str()), t("Exclude this folder\u{2026}"))
             } else {
                 (
                     split_path(&info.path).map(|(folder, _)| folder),
-                    "Exclude the folder it is in\u{2026}",
+                    t("Exclude the folder it is in\u{2026}"),
                 )
             };
             let can = folder.filter(|folder| {

@@ -31,6 +31,7 @@ use minisign_verify::PublicKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::i18n::t;
 use feed::{Package, Version};
 use fetch::{FetchError, Source};
 use install::Installation;
@@ -222,9 +223,9 @@ impl Installer for SystemInstaller {
                 )
             }
             #[cfg(not(all(unix, not(target_os = "macos"))))]
-            Installation::AppImage(_) => Err("not on this system".to_string()),
+            Installation::AppImage(_) => Err(t("not on this system").to_string()),
             Installation::Other => {
-                Err("this copy of the program is not one that replaces itself".to_string())
+                Err(t("this copy of the program is not one that replaces itself").to_string())
             }
         }
     }

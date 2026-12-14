@@ -21,6 +21,7 @@ use eframe::egui::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::t;
 use crate::icons::{self, Symbol};
 use crate::theme::Palette;
 
@@ -62,8 +63,8 @@ impl Search {
             out.push(self.filter.as_str());
         }
         match self.mode {
-            1 => out.push("Names"),
-            2 => out.push("Contents"),
+            1 => out.push(t("Names")),
+            2 => out.push(t("Contents")),
             _ => {}
         }
         if self.match_case {
@@ -512,13 +513,13 @@ impl List {
                                 let first_recent = lines.iter().position(|line| !line.saved);
                                 for (index, line) in lines.iter().enumerate() {
                                     if index == 0 && line.saved {
-                                        heading(ui, "Saved", palette);
+                                        heading(ui, t("Saved"), palette);
                                     }
                                     if Some(index) == first_recent {
                                         if index > 0 {
                                             ui.add_space(4.0);
                                         }
-                                        heading(ui, "Recent", palette);
+                                        heading(ui, t("Recent"), palette);
                                     }
                                     let did = line_ui(ui, line, index == self.marked, palette);
                                     if scroll && index == self.marked {
@@ -540,7 +541,7 @@ impl List {
                                     ui.separator();
                                     let clear = ui.add(
                                         egui::Button::new(
-                                            RichText::new("Forget recent searches")
+                                            RichText::new(t("Forget recent searches"))
                                                 .size(12.0)
                                                 .color(palette.dim),
                                         )
@@ -638,7 +639,7 @@ fn line_ui(ui: &mut Ui, line: &Line, marked: bool, palette: &Palette) -> LineDid
     if marked || response.hovered() {
         if !line.saved {
             let cross = icons::symbol_button(&mut child, Symbol::Close, 22.0, false)
-                .on_hover_text("Forget this search (Shift+Delete)");
+                .on_hover_text(t("Forget this search (Shift+Delete)"));
             did.forget = cross.clicked();
         }
         let star = icons::symbol_button(
@@ -652,9 +653,9 @@ fn line_ui(ui: &mut Ui, line: &Line, marked: bool, palette: &Palette) -> LineDid
             false,
         )
         .on_hover_text(if line.saved {
-            "No longer keep this search"
+            t("No longer keep this search")
         } else {
-            "Keep this search"
+            t("Keep this search")
         });
         did.keep = star.clicked();
         right = star.rect.left();

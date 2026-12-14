@@ -23,6 +23,7 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, TextFormat, TextureHandle, TextureOptions, Ui,
 };
 
+use crate::i18n::{t, tf};
 use crate::icons::{self, Symbol};
 use crate::platform;
 use crate::results::{ResultSet, RowInfo};
@@ -282,7 +283,7 @@ impl PreviewPane {
         self.current_match = 0;
         self.scroll_to_match = false;
         self.body = if row.info.is_dir {
-            Body::Note("Folder")
+            Body::Note(t("Folder"))
         } else {
             let picture = row.info.kind == Some(ContentKind::Image);
             match row.info.content {
@@ -294,17 +295,19 @@ impl PreviewPane {
                     });
                     Body::Loading
                 }
-                ContentState::Pending if row.info.online => Body::Note(KEPT_ONLINE),
-                ContentState::Pending if picture => Body::Note(WAITING_FOR_RECOGNITION),
-                ContentState::Pending => Body::Note("Waiting to be indexed…"),
+                ContentState::Pending if row.info.online => Body::Note(t(KEPT_ONLINE)),
+                ContentState::Pending if picture => Body::Note(t(WAITING_FOR_RECOGNITION)),
+                ContentState::Pending => Body::Note(t("Waiting to be indexed…")),
                 ContentState::Failed if picture => {
-                    Body::Note("No writing was found in this picture.")
+                    Body::Note(t("No writing was found in this picture."))
                 }
-                ContentState::Failed => Body::Note(
+                ContentState::Failed => Body::Note(t(
                     "No text could be read from this file. It may be encrypted, damaged, \
                      not a text document, or a scan without legible writing.",
-                ),
-                ContentState::None => Body::Note("The contents of this file type are not indexed."),
+                )),
+                ContentState::None => {
+                    Body::Note(t("The contents of this file type are not indexed."))
+                }
             }
         };
         match (&mut self.paged, paged_kind(&row)) {
@@ -331,8 +334,8 @@ impl PreviewPane {
                 .as_ref()
                 .is_some_and(|row| row.info.content == ContentState::Scanned);
             self.body = match done.preview {
-                None if scan => Body::Note(WAITING_FOR_RECOGNITION),
-                None => Body::Note("The text of this file is not available."),
+                None if scan => Body::Note(t(WAITING_FOR_RECOGNITION)),
+                None => Body::Note(t("The text of this file is not available.")),
                 Some(preview) => {
                     let parts = paginate(&preview.text, PART_BYTES);
                     let loaded = Loaded { preview, parts };
@@ -438,7 +441,7 @@ impl PreviewPane {
         let mut action = None;
         let Some(row) = self.row.clone() else {
             ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("Select a result to preview it").color(palette.faint));
+                ui.label(RichText::new(t("Select a result to preview it")).color(palette.faint));
             });
             return None;
         };
@@ -464,7 +467,7 @@ impl PreviewPane {
             facts.push(row.size_text.clone());
         }
         if !row.modified_text.is_empty() {
-            facts.push(format!("Modified {}", row.modified_text));
+            facts.push(tf("Modified {}", &[&row.modified_text]));
         }
         facts.push(describe(&row).to_string());
         ui.label(
@@ -476,21 +479,24 @@ impl PreviewPane {
         let open_at = self.page_to_open(row.info.id);
         ui.horizontal(|ui| {
             let open_hint = match open_at {
-                Some(page) => format!("Enter · at page {page}, if the PDF viewer can be told"),
+                Some(page) => tf(
+                    "Enter · at page {}, if the PDF viewer can be told",
+                    &[&page.to_string()],
+                ),
                 None => "Enter".to_string(),
             };
-            if ui.button("Open").on_hover_text(open_hint).clicked() {
+            if ui.button(t("Open")).on_hover_text(open_hint).clicked() {
                 action = Some(PreviewAction::Open);
             }
             if ui
-                .button(platform::SHOW_IN_FOLDER)
+                .button(t(platform::SHOW_IN_FOLDER))
                 .on_hover_text(format!("{}+Enter", platform::CMD))
                 .clicked()
             {
                 action = Some(PreviewAction::Reveal);
             }
             if ui
-                .button("Copy path")
+                .button(t("Copy path"))
                 .on_hover_text(format!("{}+Shift+C", platform::CMD))
                 .clicked()
             {
@@ -522,32 +528,42 @@ impl PreviewPane {
             if let Body::Text(loaded) = &self.body {
                 let count = loaded.preview.highlights.len();
                 if count == 0 {
-                    ui.label(small("No matches in the text (matched by name)".into()));
+                    ui.label(small(t("No matches in the text (matched by name)").into()));
                 } else {
                     if icons::symbol_button(ui, Symbol::Up, 22.0, true)
-                        .on_hover_text("Previous match (Shift+F3)")
+                        .on_hover_text(t("Previous match (Shift+F3)"))
                         .clicked()
                     {
                         step = Some(false);
                     }
                     if icons::symbol_button(ui, Symbol::Down, 22.0, true)
-                        .on_hover_text("Next match (F3)")
+                        .on_hover_text(t("Next match (F3)"))
                         .clicked()
                     {
                         step = Some(true);
                     }
                     let more = if count >= MAX_MATCHES { "+" } else { "" };
                     ui.label(small(format!(
-                        "Match {} of {}{more}",
-                        self.current_match + 1,
-                        anything_core::text::format_count(count as u64),
+                        "{}{more}",
+                        tf(
+                            "Match {} of {}",
+                            &[
+                                &(self.current_match + 1).to_string(),
+                                &anything_core::text::format_count(count as u64),
+                            ],
+                        ),
                     )));
                 }
                 if !as_pages && loaded.parts.len() > 1 {
                     ui.label(small(format!(
-                        "·  part {} of {}",
-                        self.part + 1,
-                        loaded.parts.len()
+                        "·  {}",
+                        tf(
+                            "part {} of {}",
+                            &[
+                                &(self.part + 1).to_string(),
+                                &loaded.parts.len().to_string(),
+                            ],
+                        ),
                     )));
                 }
             }
@@ -558,37 +574,44 @@ impl PreviewPane {
                 if let Some(count) = paged.count.filter(|&count| count > 1) {
                     ui.add_space(6.0);
                     let back = icons::symbol_button(ui, Symbol::Left, 22.0, true)
-                        .on_hover_text("Previous page");
+                        .on_hover_text(t("Previous page"));
                     if back.clicked() && paged.page > 0 {
                         turn = Some(paged.page - 1);
                     }
-                    ui.label(small(format!("Page {} of {count}", paged.page + 1)));
+                    ui.label(small(tf(
+                        "Page {} of {}",
+                        &[&(paged.page + 1).to_string(), &count.to_string()],
+                    )));
                     let on = icons::symbol_button(ui, Symbol::Right, 22.0, true)
-                        .on_hover_text("Next page");
+                        .on_hover_text(t("Next page"));
                     if on.clicked() && paged.page + 1 < count {
                         turn = Some(paged.page + 1);
                     }
                 }
                 ui.add_space(6.0);
                 if icons::symbol_button(ui, Symbol::Minus, 22.0, true)
-                    .on_hover_text("Smaller")
+                    .on_hover_text(t("Smaller"))
                     .clicked()
                 {
                     zoom = Some(paged.zoom / ZOOM_STEP);
                 }
                 if icons::symbol_button(ui, Symbol::Plus, 22.0, true)
-                    .on_hover_text(format!("Larger (or {} and the mouse wheel)", platform::CMD))
+                    .on_hover_text(tf("Larger (or {} and the mouse wheel)", &[platform::CMD]))
                     .clicked()
                 {
                     zoom = Some(paged.zoom * ZOOM_STEP);
                 }
             }
             ui.add_space(6.0);
-            let label = if paged.picture { "Picture" } else { "Page" };
+            let label = if paged.picture {
+                t("Picture")
+            } else {
+                t("Page")
+            };
             ui.selectable_value(&mut self.as_pages, true, label)
-                .on_hover_text("Show the file as it looks");
-            ui.selectable_value(&mut self.as_pages, false, "Text")
-                .on_hover_text("Show the text that was found in the file");
+                .on_hover_text(t("Show the file as it looks"));
+            ui.selectable_value(&mut self.as_pages, false, t("Text"))
+                .on_hover_text(t("Show the text that was found in the file"));
         });
         if let Some(forward) = step {
             self.step_match(forward);
@@ -675,10 +698,13 @@ impl PreviewPane {
         {
             ui.add_space(8.0);
             ui.label(
-                RichText::new(format!("Page {} cannot be shown: {reason}.", page + 1))
-                    .color(palette.dim),
+                RichText::new(tf(
+                    "Page {} cannot be shown: {}.",
+                    &[&(page + 1).to_string(), reason],
+                ))
+                .color(palette.dim),
             );
-            if matches!(self.body, Body::Text(_)) && ui.link("Show its text").clicked() {
+            if matches!(self.body, Body::Text(_)) && ui.link(t("Show its text")).clicked() {
                 self.as_pages = false;
             }
             return;
@@ -687,7 +713,7 @@ impl PreviewPane {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(RichText::new("Loading…").color(palette.dim));
+                ui.label(RichText::new(t("Loading…")).color(palette.dim));
             });
             return;
         };
@@ -796,7 +822,7 @@ impl PreviewPane {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("Loading…").color(palette.dim));
+                    ui.label(RichText::new(t("Loading…")).color(palette.dim));
                 });
             }
             Body::Text(loaded) => {
@@ -819,7 +845,7 @@ impl PreviewPane {
                     .show(ui, |ui| {
                         if part > 0
                             && ui
-                                .link(RichText::new("« Earlier text").size(12.5))
+                                .link(RichText::new(t("« Earlier text")).size(12.5))
                                 .clicked()
                         {
                             turn_part = Some(part - 1);
@@ -853,12 +879,15 @@ impl PreviewPane {
                             }
                         }
                         if part + 1 < loaded.parts.len() {
-                            if ui.link(RichText::new("More text »").size(12.5)).clicked() {
+                            if ui
+                                .link(RichText::new(t("More text »")).size(12.5))
+                                .clicked()
+                            {
                                 turn_part = Some(part + 1);
                             }
                         } else if loaded.preview.truncated {
                             ui.label(
-                                RichText::new("The preview ends here; the file is longer.")
+                                RichText::new(t("The preview ends here; the file is longer."))
                                     .color(palette.faint)
                                     .size(12.5),
                             );
@@ -910,7 +939,7 @@ fn draw_page(
         .map_err(|e| e.to_string())?;
     let size = [view.width as usize, view.height as usize];
     if size[0] == 0 || size[1] == 0 || size[0].max(size[1]) > job.max_side as usize {
-        return Err("it has no size that can be shown".into());
+        return Err(t("it has no size that can be shown").into());
     }
     let mut words = view.words;
     // What was recognised on the page comes after what was typed on it, as
@@ -1004,17 +1033,17 @@ fn current_spot(marks: &Marks, current: usize) -> Option<usize> {
 
 fn describe(row: &RowInfo) -> &'static str {
     if row.info.is_dir {
-        return "Folder";
+        return t("Folder");
     }
     match row.info.kind {
-        Some(ContentKind::Pdf) => "PDF document",
-        Some(ContentKind::Docx | ContentKind::Doc) => "Word document",
-        Some(ContentKind::Xlsx | ContentKind::Xls) => "Excel workbook",
-        Some(ContentKind::Pptx | ContentKind::Ppt) => "PowerPoint presentation",
-        Some(ContentKind::Odf) => "OpenDocument file",
-        Some(ContentKind::Epub) => "E-book",
-        Some(ContentKind::Rtf) => "Rich text document",
-        Some(ContentKind::Html) => "Web page",
+        Some(ContentKind::Pdf) => t("PDF document"),
+        Some(ContentKind::Docx | ContentKind::Doc) => t("Word document"),
+        Some(ContentKind::Xlsx | ContentKind::Xls) => t("Excel workbook"),
+        Some(ContentKind::Pptx | ContentKind::Ppt) => t("PowerPoint presentation"),
+        Some(ContentKind::Odf) => t("OpenDocument file"),
+        Some(ContentKind::Epub) => t("E-book"),
+        Some(ContentKind::Rtf) => t("Rich text document"),
+        Some(ContentKind::Html) => t("Web page"),
         // Pictures are named by their category, read or not.
         Some(ContentKind::Text | ContentKind::Image) | None => row.info.category.label(),
     }

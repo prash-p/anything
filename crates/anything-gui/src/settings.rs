@@ -15,6 +15,7 @@ use eframe::egui::{self, RichText, Ui};
 use crate::app::UiState;
 use crate::desktop::hotkey::Hotkey;
 use crate::desktop::{Desktop, HotkeyState, Prefs};
+use crate::i18n::{self, t, tf, Language};
 use crate::icons::{self, Symbol};
 use crate::platform;
 use crate::results::format_time;
@@ -77,7 +78,7 @@ const CHOOSE_TO_EXCLUDE: &str = "Choose a folder to exclude";
 const REMOVE_WIDTH: f32 = 78.0;
 
 /// The pages of the settings dialog.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Page {
     Folders,
     Indexing,
@@ -90,10 +91,10 @@ impl Page {
 
     fn label(self) -> &'static str {
         match self {
-            Page::Folders => "Folders",
-            Page::Indexing => "Indexing",
-            Page::Filters => "Filters",
-            Page::General => "General",
+            Page::Folders => t("Folders"),
+            Page::Indexing => t("Indexing"),
+            Page::Filters => t("Filters"),
+            Page::General => t("General"),
         }
     }
 }
@@ -291,7 +292,7 @@ impl SettingsDialog {
     fn add_root(&mut self, path: &str) {
         match normalize_root(path) {
             Ok(root) if !std::path::Path::new(&root).is_dir() => {
-                self.error = Some(format!("{root} is not a folder"));
+                self.error = Some(tf("{} is not a folder", &[&root]));
             }
             Ok(root) => {
                 // Asked for by name, it is indexed: it cannot be left out
@@ -368,7 +369,7 @@ impl SettingsDialog {
             .frame(frame)
             .show(ctx, |ui| {
                 ui.set_width(580.0_f32.min(ctx.content_rect().width() - 72.0));
-                ui.heading("Settings");
+                ui.heading(t("Settings"));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     for page in Page::ALL {
@@ -388,8 +389,11 @@ impl SettingsDialog {
                 // The same height for every page, so that the dialog does
                 // not jump when the page changes.
                 let height = (ctx.content_rect().height() - 250.0).clamp(160.0, 430.0);
+                // The page itself, not what it is called: the name changes
+                // with the language, and a scroll area that changes its name
+                // is a different scroll area, which would lose its place.
                 let mut area = egui::ScrollArea::vertical()
-                    .id_salt(self.page.label())
+                    .id_salt(self.page)
                     .min_scrolled_height(height)
                     .max_height(height);
                 if std::mem::take(&mut self.scroll_to_top) {
@@ -399,10 +403,10 @@ impl SettingsDialog {
                     ui.set_min_height(height);
                     if read_only && matches!(self.page, Page::Folders | Page::Indexing) {
                         ui.label(
-                            RichText::new(
+                            RichText::new(t(
                                 "Another running Anything owns the index, so indexing \
                                  settings can only be changed there.",
-                            )
+                            ))
                             .color(palette.warning),
                         );
                         ui.add_space(6.0);
@@ -436,7 +440,7 @@ impl SettingsDialog {
                             ui.add_space(12.0);
                             self.background_section(ui, desktop, palette);
                             ui.add_space(12.0);
-                            section_title(ui, "New versions");
+                            section_title(ui, t("New versions"));
                             if let Some(update::ui::Action::Open(url)) =
                                 update::ui::settings_section(ui, updater, palette)
                             {
@@ -453,14 +457,14 @@ impl SettingsDialog {
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(!read_only, egui::Button::new("Rescan now"))
-                        .on_hover_text("Check all folders for changes (F5)")
+                        .add_enabled(!read_only, egui::Button::new(t("Rescan now")))
+                        .on_hover_text(t("Check all folders for changes (F5)"))
                         .clicked()
                     {
                         engine.rescan();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Save").clicked() {
+                        if ui.button(t("Save")).clicked() {
                             // What was typed and not added yet is meant.
                             self.error = None;
                             if !read_only && !self.new_root.trim().is_empty() {
@@ -480,7 +484,10 @@ impl SettingsDialog {
                                 match filters::save(&engine.paths().filters_file(), &kept) {
                                     Ok(()) => self.saved_filters = Some(kept),
                                     Err(e) => {
-                                        self.error = Some(format!("Cannot save the filters: {e}"))
+                                        self.error = Some(tf(
+                                            "Cannot save the filters: {}",
+                                            &[&e.to_string()],
+                                        ))
                                     }
                                 }
                             }
@@ -504,12 +511,15 @@ impl SettingsDialog {
                                         close = true;
                                     }
                                     Err(e) => {
-                                        self.error = Some(format!("Cannot save the settings: {e}"))
+                                        self.error = Some(tf(
+                                            "Cannot save the settings: {}",
+                                            &[&e.to_string()],
+                                        ))
                                     }
                                 }
                             }
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(t("Cancel")).clicked() {
                             close = true;
                         }
                     });
@@ -569,11 +579,15 @@ impl SettingsDialog {
                 }
                 None => {
                     self.recording_hint = Some(if cfg!(target_os = "macos") {
-                        "Hold Ctrl or Cmd (and Shift or Option, if you like) and press a \
-                         letter, a digit, Space or a function key."
+                        t(
+                            "Hold Ctrl or Cmd (and Shift or Option, if you like) and press a \
+                           letter, a digit, Space or a function key.",
+                        )
                     } else {
-                        "Hold Ctrl or Alt (and Shift, if you like) and press a letter, \
-                         a digit, Space or a function key."
+                        t(
+                            "Hold Ctrl or Alt (and Shift, if you like) and press a letter, \
+                           a digit, Space or a function key.",
+                        )
                     });
                 }
             }
@@ -581,17 +595,24 @@ impl SettingsDialog {
     }
 
     fn background_section(&mut self, ui: &mut Ui, desktop: &Desktop, palette: &Palette) {
-        section_title(ui, "In the background");
+        section_title(ui, t("In the background"));
         let mut prefs = desktop.prefs();
         let mut keep_running = prefs.keep_running && prefs.asked_about_closing;
         if ui
-            .checkbox(&mut keep_running, "Keep running when the window is closed")
+            .checkbox(
+                &mut keep_running,
+                t("Keep running when the window is closed"),
+            )
             .on_hover_text(if cfg!(target_os = "macos") {
-                "Anything keeps its index up to date and its window comes back at once. \
-                 Use Quit in the menu of its icon in the menu bar, or Cmd+Q, to stop it."
+                t(
+                    "Anything keeps its index up to date and its window comes back at once. \
+                   Use Quit in the menu of its icon in the menu bar, or Cmd+Q, to stop it.",
+                )
             } else {
-                "Anything keeps its index up to date and its window comes back at once. \
-                 Use Quit in the menu of its icon, or Ctrl+Q, to stop it."
+                t(
+                    "Anything keeps its index up to date and its window comes back at once. \
+                   Use Quit in the menu of its icon, or Ctrl+Q, to stop it.",
+                )
             })
             .changed()
         {
@@ -603,8 +624,8 @@ impl SettingsDialog {
         if let Some(program) = desktop.program() {
             let mut starts = self.starts_at_login;
             if ui
-                .checkbox(&mut starts, "Start Anything when I sign in")
-                .on_hover_text("It starts without a window and waits in the background.")
+                .checkbox(&mut starts, t("Start Anything when I sign in"))
+                .on_hover_text(t("It starts without a window and waits in the background."))
                 .changed()
             {
                 match program.start_at_login(starts) {
@@ -620,11 +641,11 @@ impl SettingsDialog {
         let hotkey = desktop.hotkey_state();
         if hotkey == HotkeyState::Unavailable {
             ui.label(
-                RichText::new(
+                RichText::new(t(
                     "This desktop does not let programs listen for a shortcut themselves. \
                      To show and hide Anything with a key, add a keyboard shortcut for this \
                      command in your desktop\u{2019}s settings:",
-                )
+                ))
                 .color(palette.dim),
             );
             let command = desktop
@@ -632,7 +653,7 @@ impl SettingsDialog {
                 .map(|program| program.command_line("--toggle"))
                 .unwrap_or_else(|| "anything --toggle".to_string());
             ui.horizontal(|ui| {
-                if ui.button("Copy").clicked() {
+                if ui.button(t("Copy")).clicked() {
                     ui.ctx().copy_text(command.clone());
                 }
                 ui.add(egui::Label::new(RichText::new(&command).monospace()).truncate());
@@ -640,10 +661,10 @@ impl SettingsDialog {
             return;
         }
         ui.horizontal(|ui| {
-            ui.label("Shortcut to show and hide the window:");
+            ui.label(t("Shortcut to show and hide the window:"));
             if self.recording {
-                ui.label(RichText::new("Press the new shortcut\u{2026}").strong());
-                if ui.button("Cancel").clicked() {
+                ui.label(RichText::new(t("Press the new shortcut\u{2026}")).strong());
+                if ui.button(t("Cancel")).clicked() {
                     self.keep_shortcut();
                 }
             } else {
@@ -652,11 +673,11 @@ impl SettingsDialog {
                     _ => "none".to_string(),
                 };
                 ui.label(RichText::new(current).strong());
-                if ui.button("Change\u{2026}").clicked() {
+                if ui.button(t("Change\u{2026}")).clicked() {
                     self.recording = true;
                     self.recording_hint = None;
                 }
-                if !prefs.hotkey.trim().is_empty() && ui.button("Remove").clicked() {
+                if !prefs.hotkey.trim().is_empty() && ui.button(t("Remove")).clicked() {
                     prefs.hotkey.clear();
                     desktop.set_prefs(prefs);
                 }
@@ -664,17 +685,18 @@ impl SettingsDialog {
         });
         if self.recording {
             let hint = self.recording_hint.unwrap_or(if cfg!(target_os = "macos") {
-                "For example Option+Shift+Space or Ctrl+Cmd+F. Esc keeps the current one."
+                t("For example Option+Shift+Space or Ctrl+Cmd+F. Esc keeps the current one.")
             } else {
-                "For example Alt+Shift+Space or Ctrl+Alt+F. Esc keeps the current one."
+                t("For example Alt+Shift+Space or Ctrl+Alt+F. Esc keeps the current one.")
             });
             ui.label(RichText::new(hint).color(palette.dim).size(12.5));
         } else {
             match &hotkey {
                 HotkeyState::Taken(hotkey) => {
                     ui.label(
-                        RichText::new(format!(
-                            "Another program already uses {hotkey}. Choose a different shortcut."
+                        RichText::new(tf(
+                            "Another program already uses {}. Choose a different shortcut.",
+                            &[&hotkey.to_string()],
                         ))
                         .color(palette.warning),
                     );
@@ -694,16 +716,16 @@ impl SettingsDialog {
         status: &Status,
         palette: &Palette,
     ) {
-        section_title(ui, "Indexed folders");
+        section_title(ui, t("Indexed folders"));
         let mut remove = None;
         if self.draft.roots.is_empty() {
-            ui.label(RichText::new("No folders yet. Add one below.").color(palette.dim));
+            ui.label(RichText::new(t("No folders yet. Add one below.")).color(palette.dim));
         }
         for (i, root) in self.draft.roots.iter().enumerate() {
             ui.horizontal(|ui| {
                 if ui
-                    .small_button("Remove")
-                    .on_hover_text("Stop indexing this folder")
+                    .small_button(t("Remove"))
+                    .on_hover_text(t("Stop indexing this folder"))
                     .clicked()
                 {
                     remove = Some(i);
@@ -716,9 +738,9 @@ impl SettingsDialog {
                 });
                 let label = ui.add(egui::Label::new(text).truncate());
                 if missing {
-                    label.on_hover_text(
+                    label.on_hover_text(t(
                         "This folder is not available right now. Its index is kept.",
-                    );
+                    ));
                 }
             });
         }
@@ -727,15 +749,15 @@ impl SettingsDialog {
         }
         ui.horizontal(|ui| {
             let browse = ui
-                .add_enabled(!self.picker.is_open(), egui::Button::new("Add folder…"))
+                .add_enabled(!self.picker.is_open(), egui::Button::new(t("Add folder…")))
                 .clicked();
             if browse {
-                self.picker.open(ctx, CHOOSE_TO_INDEX, None);
+                self.picker.open(ctx, t(CHOOSE_TO_INDEX), None);
             }
-            let add_typed = ui.button("Add").clicked();
+            let add_typed = ui.button(t("Add")).clicked();
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.new_root)
-                    .hint_text("or type a folder path")
+                    .hint_text(t("or type a folder path"))
                     .desired_width(f32::INFINITY),
             );
             let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -767,14 +789,18 @@ impl SettingsDialog {
         ui.add_space(4.0);
         let mut add = None;
         ui.horizontal_wrapped(|ui| {
-            ui.label(small_note("Cloud storage on this computer:", palette.dim));
+            ui.label(small_note(
+                t("Cloud storage on this computer:"),
+                palette.dim,
+            ));
             for folder in &offered {
                 let path = folder.path.display().to_string();
                 if ui
-                    .small_button(format!("Add {}", folder.name))
+                    .small_button(tf("Add {}", &[&folder.name]))
                     .on_hover_text(format!(
-                        "{path}\n\nFiles that are kept online are found by name; \
-                         Indexing has a setting for reading their contents as well."
+                        "{path}\n\n{}",
+                        t("Files that are kept online are found by name; \
+                           Indexing has a setting for reading their contents as well."),
                     ))
                     .clicked()
                 {
@@ -789,17 +815,17 @@ impl SettingsDialog {
 
     /// The folders that are left out of the index, one by one.
     fn excluded_section(&mut self, ui: &mut Ui, ctx: &egui::Context, palette: &Palette) {
-        section_title(ui, "Excluded folders");
+        section_title(ui, t("Excluded folders"));
         ui.label(small_note(
-            "Nothing in these folders is indexed, so nothing in them is found.",
+            t("Nothing in these folders is indexed, so nothing in them is found."),
             palette.dim,
         ));
         let mut remove = None;
         for (i, folder) in self.draft.excluded_folders.iter().enumerate() {
             ui.horizontal(|ui| {
                 if ui
-                    .small_button("Remove")
-                    .on_hover_text("Index this folder again")
+                    .small_button(t("Remove"))
+                    .on_hover_text(t("Index this folder again"))
                     .clicked()
                 {
                     remove = Some(i);
@@ -818,7 +844,7 @@ impl SettingsDialog {
                 });
                 let label = ui.add(egui::Label::new(text).truncate());
                 if !indexed {
-                    label.on_hover_text("This folder is in none of the indexed folders.");
+                    label.on_hover_text(t("This folder is in none of the indexed folders."));
                 }
             });
         }
@@ -829,18 +855,18 @@ impl SettingsDialog {
             let browse = ui
                 .add_enabled(
                     !self.exclude_picker.is_open(),
-                    egui::Button::new("Exclude folder…"),
+                    egui::Button::new(t("Exclude folder…")),
                 )
                 .clicked();
             if browse {
                 // Where there is something to leave out.
                 let start = self.draft.roots.first().cloned();
-                self.exclude_picker.open(ctx, CHOOSE_TO_EXCLUDE, start);
+                self.exclude_picker.open(ctx, t(CHOOSE_TO_EXCLUDE), start);
             }
-            let exclude_typed = ui.button("Exclude").clicked();
+            let exclude_typed = ui.button(t("Exclude")).clicked();
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.new_excluded)
-                    .hint_text("or type a folder path")
+                    .hint_text(t("or type a folder path"))
                     .desired_width(f32::INFINITY),
             );
             let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -852,23 +878,23 @@ impl SettingsDialog {
     }
 
     fn options_section(&mut self, ui: &mut Ui, status: &Status, palette: &Palette) {
-        section_title(ui, "What to index");
+        section_title(ui, t("What to index"));
         ui.checkbox(
             &mut self.draft.index_contents,
-            "Index the text inside files",
+            t("Index the text inside files"),
         )
-        .on_hover_text(
+        .on_hover_text(t(
             "PDF, Word, Excel, PowerPoint, OpenDocument, RTF, e-books, web pages, \
                  plain text and source code. Without this only names are searchable.",
-        );
+        ));
         ui.add_enabled_ui(self.draft.index_contents, |ui| {
             ui.checkbox(
                 &mut self.draft.index_unknown_as_text,
-                "Also try files of unknown type as plain text",
+                t("Also try files of unknown type as plain text"),
             )
-            .on_hover_text("Files that turn out to be binary are skipped.");
+            .on_hover_text(t("Files that turn out to be binary are skipped."));
             ui.horizontal(|ui| {
-                ui.label("Skip the contents of files larger than");
+                ui.label(t("Skip the contents of files larger than"));
                 ui.add(
                     egui::DragValue::new(&mut self.draft.max_file_size_mb)
                         .range(1..=4096)
@@ -878,15 +904,17 @@ impl SettingsDialog {
         });
         ui.checkbox(
             &mut self.draft.index_hidden,
-            "Include hidden files and folders",
+            t("Include hidden files and folders"),
         );
-        ui.checkbox(&mut self.draft.watch, "Update the index as files change")
-            .on_hover_text("Changes are picked up within seconds while Anything is running.");
+        ui.checkbox(&mut self.draft.watch, t("Update the index as files change"))
+            .on_hover_text(t(
+                "Changes are picked up within seconds while Anything is running.",
+            ));
         ui.checkbox(
             &mut self.draft.rescan_automatically,
-            "Check all folders for changes at every start, and from time to time",
+            t("Check all folders for changes at every start, and from time to time"),
         )
-        .on_hover_text(
+        .on_hover_text(t(
             "Anything goes through every indexed folder when it starts, and now and \
              then while it runs, to find what changed while it was not looking. Only \
              files that are new or have changed are read.\n\n\
@@ -894,14 +922,14 @@ impl SettingsDialog {
              Rescan now below. That suits a large or slow drive, and an index that \
              is carried about with its drive. A folder you add is still indexed \
              right away.",
-        );
+        ));
         if !self.draft.rescan_automatically {
             let checked = match status.last_checked {
-                Some(secs) => format!(
+                Some(secs) => tf(
                     "Folders are checked when you ask (F5). Last checked: {}.",
-                    format_time(secs.saturating_mul(1_000_000_000))
+                    &[&format_time(secs.saturating_mul(1_000_000_000))],
                 ),
-                None => "Folders are checked when you ask (F5).".to_string(),
+                None => t("Folders are checked when you ask (F5).").to_string(),
             };
             ui.label(small_note(&checked, palette.dim));
         }
@@ -914,9 +942,9 @@ impl SettingsDialog {
     fn file_table_option(&mut self, ui: &mut Ui, status: &Status, palette: &Palette) {
         ui.checkbox(
             &mut self.draft.ntfs_fast_scan,
-            "List drives from their file table (NTFS)",
+            t("List drives from their file table (NTFS)"),
         )
-        .on_hover_text(
+        .on_hover_text(t(
             "Every NTFS drive keeps a table of all its files. Reading that table \
              lists a whole drive in seconds, where going through its folders \
              takes minutes.\n\n\
@@ -924,7 +952,7 @@ impl SettingsDialog {
              Windows therefore asks whether Anything may; say no and the folders \
              are gone through as before. Scans that Anything starts by itself \
              never ask.",
-        );
+        ));
         if !self.draft.ntfs_fast_scan {
             return;
         }
@@ -932,13 +960,13 @@ impl SettingsDialog {
             FileTableUse::Off => {}
             FileTableUse::Used => {
                 ui.label(small_note(
-                    "The last scan took its list from the file table.",
+                    t("The last scan took its list from the file table."),
                     palette.faint,
                 ));
             }
             FileTableUse::Unavailable(why) => {
                 ui.label(small_note(
-                    &format!("The last scan went through the folders: {why}."),
+                    &tf("The last scan went through the folders: {}.", &[why]),
                     palette.dim,
                 ));
             }
@@ -946,8 +974,8 @@ impl SettingsDialog {
     }
 
     fn exclusions_section(&mut self, ui: &mut Ui, palette: &Palette) {
-        section_title(ui, "What to leave out");
-        ui.label("Skip files and folders matching (one pattern per line)");
+        section_title(ui, t("What to leave out"));
+        ui.label(t("Skip files and folders matching (one pattern per line)"));
         ui.add(
             egui::TextEdit::multiline(&mut self.excludes)
                 .desired_rows(4)
@@ -955,11 +983,9 @@ impl SettingsDialog {
                 .font(egui::TextStyle::Monospace),
         );
         ui.label(
-            RichText::new(
-                "A name such as node_modules or *.tmp matches anywhere; \
+            RichText::new(t("A name such as node_modules or *.tmp matches anywhere; \
                  a pattern with a slash such as build/output matches that path. \
-                 Single folders are left out under Folders.",
-            )
+                 Single folders are left out under Folders."))
             .color(palette.faint)
             .size(12.0),
         );
@@ -970,14 +996,14 @@ impl SettingsDialog {
     /// Text recognition for scanned documents and pictures.
     /// Files that cloud storage keeps online.
     fn online_section(&mut self, ui: &mut Ui, status: &Status, palette: &Palette) {
-        section_title(ui, "Files kept online");
+        section_title(ui, t("Files kept online"));
         let contents = self.draft.index_contents;
         ui.add_enabled_ui(contents, |ui| {
             ui.checkbox(
                 &mut self.draft.cloud_read,
-                "Read the contents of files that cloud storage keeps online",
+                t("Read the contents of files that cloud storage keeps online"),
             )
-            .on_hover_text(
+            .on_hover_text(t(
                 "OneDrive, Google Drive, iCloud Drive, Dropbox and others can keep \
                  files online to save space on this computer. Such files are always \
                  found by name.\n\n\
@@ -986,65 +1012,71 @@ impl SettingsDialog {
                  space here afterwards. What was read stays in the index for as long \
                  as the file does not change. This happens in the background, the \
                  newest files first, and uses the internet connection.",
-            );
+            ));
         });
         let reads = contents && self.draft.cloud_read;
         ui.add_enabled_ui(reads, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Leave files online that are larger than");
+                ui.label(t("Leave files online that are larger than"));
                 ui.add(
                     egui::DragValue::new(&mut self.draft.cloud_max_file_size_mb)
                         .range(1..=4096)
                         .suffix(" MB"),
                 )
-                .on_hover_text("Larger files are found by name only.");
+                .on_hover_text(t("Larger files are found by name only."));
             });
         });
         let online = &status.online;
         let unread = online.unread + online.scans;
         if online.files == 0 {
             ui.label(small_note(
-                "No file in the indexed folders is kept online at the moment.",
+                t("No file in the indexed folders is kept online at the moment."),
                 palette.faint,
             ));
             return;
         }
-        let mut line = format!("{} files kept online", format_count(online.files as u64));
+        let mut line = tf(
+            "{} files kept online",
+            &[&format_count(online.files as u64)],
+        );
         if !reads {
             if unread > 0 {
-                line.push_str(&format!(
-                    "  \u{B7}  {} found by name only",
-                    format_count(unread as u64)
+                line.push_str("  \u{B7}  ");
+                line.push_str(&tf(
+                    "{} found by name only",
+                    &[&format_count(unread as u64)],
                 ));
             }
         } else {
             if unread > 0 {
-                line.push_str(&format!(
-                    "  \u{B7}  {} not read yet",
-                    format_count(unread as u64)
-                ));
+                line.push_str("  \u{B7}  ");
+                line.push_str(&tf("{} not read yet", &[&format_count(unread as u64)]));
             }
             if online.too_large > 0 {
-                line.push_str(&format!(
-                    "  \u{B7}  {} larger than the limit",
-                    format_count(online.too_large as u64)
+                line.push_str("  \u{B7}  ");
+                line.push_str(&tf(
+                    "{} larger than the limit",
+                    &[&format_count(online.too_large as u64)],
                 ));
             }
             if online.files_read > 0 {
-                line.push_str(&format!(
-                    "  \u{B7}  {} fetched since Anything started ({})",
-                    format_count(online.files_read),
-                    format_size(online.bytes_read)
+                line.push_str("  \u{B7}  ");
+                line.push_str(&tf(
+                    "{} fetched since Anything started ({})",
+                    &[
+                        &format_count(online.files_read),
+                        &format_size(online.bytes_read),
+                    ],
                 ));
             }
         }
         ui.label(small_note(&line, palette.dim));
         if reads && online.scans > 0 && status.ocr.reader.is_none() {
             ui.label(small_note(
-                &format!(
+                &tf(
                     "{} of them are scans and pictures, which stay online until text \
                      recognition can read them.",
-                    format_count(online.scans as u64)
+                    &[&format_count(online.scans as u64)],
                 ),
                 palette.faint,
             ));
@@ -1052,39 +1084,39 @@ impl SettingsDialog {
         if let Some(problem) = &online.problem {
             ui.label(small_note(problem, palette.warning));
             ui.label(small_note(
-                "Save or press F5 in the main window to try again.",
+                t("Save or press F5 in the main window to try again."),
                 palette.faint,
             ));
         }
     }
 
     fn scans_section(&mut self, ui: &mut Ui, status: &Status, palette: &Palette) {
-        section_title(ui, "Scanned documents and pictures");
+        section_title(ui, t("Scanned documents and pictures"));
         let contents = self.draft.index_contents;
         ui.add_enabled_ui(contents, |ui| {
-            ui.checkbox(&mut self.draft.ocr, "Read the text in scanned documents")
-                .on_hover_text(
+            ui.checkbox(&mut self.draft.ocr, t("Read the text in scanned documents"))
+                .on_hover_text(t(
                     "Pages of PDF files that are pictures of text \u{2014} scans, faxes, \
                      photographed letters \u{2014} are read by text recognition (OCR). \
                      That takes a few seconds for a page, so it happens in the \
                      background, the newest documents first.",
-                );
+                ));
         });
         let reads = contents && self.draft.ocr;
         ui.add_enabled_ui(reads, |ui| {
-            ui.checkbox(&mut self.draft.ocr_images, "Read pictures as well")
-                .on_hover_text(
+            ui.checkbox(&mut self.draft.ocr_images, t("Read pictures as well"))
+                .on_hover_text(t(
                     "Photos of documents, screenshots and scans saved as pictures \
                      (JPEG, PNG, TIFF, BMP, GIF, WebP). Pictures without writing \
                      are simply found by name, as before.",
-                );
+                ));
         });
         if !reads {
             if status.ocr.waiting > 0 {
                 ui.label(small_note(
-                    &format!(
+                    &tf(
                         "{} scanned documents are found by name only.",
-                        format_count(status.ocr.waiting as u64)
+                        &[&format_count(status.ocr.waiting as u64)],
                     ),
                     palette.faint,
                 ));
@@ -1096,16 +1128,16 @@ impl SettingsDialog {
         let Some(recognizer) = recognizer.clone() else {
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Nothing on this computer can read scans yet.")
+                RichText::new(t("Nothing on this computer can read scans yet."))
                     .color(palette.warning),
             );
             ui.label(small_note(ocr::how_to_get_one(), palette.dim));
             ui.horizontal(|ui| {
-                if ui.button("Look again").clicked() {
+                if ui.button(t("Look again")).clicked() {
                     self.recognizer = None;
                 }
                 ui.label(small_note(
-                    "Scans are read as soon as it is there.",
+                    t("Scans are read as soon as it is there."),
                     palette.faint,
                 ));
             });
@@ -1130,21 +1162,25 @@ impl SettingsDialog {
                 .join(", ")
         };
         let selected = if chosen.is_empty() {
-            format!("Automatic ({})", names(&recognizer.languages(&[])))
+            tf("Automatic ({})", &[&names(&recognizer.languages(&[]))])
         } else {
             names(&chosen)
         };
         let before = chosen.clone();
         ui.horizontal(|ui| {
-            ui.label(if most == 1 { "Language" } else { "Languages" });
+            ui.label(if most == 1 {
+                t("Language")
+            } else {
+                t("Languages")
+            });
             egui::ComboBox::from_id_salt("ocr-languages")
                 .selected_text(selected)
                 .width(260.0)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show_ui(ui, |ui| {
                     if ui
-                        .selectable_label(chosen.is_empty(), "Automatic")
-                        .on_hover_text("The languages this computer is set up for.")
+                        .selectable_label(chosen.is_empty(), t("Automatic"))
+                        .on_hover_text(t("The languages this computer is set up for."))
                         .clicked()
                     {
                         chosen.clear();
@@ -1171,15 +1207,16 @@ impl SettingsDialog {
         }
         if most > 1 {
             ui.label(small_note(
-                &format!(
-                    "Up to {most} at a time: every further language makes reading slower \
-                     and no better. A change applies to what is read from then on."
+                &tf(
+                    "Up to {} at a time: every further language makes reading slower \
+                     and no better. A change applies to what is read from then on.",
+                    &[&most.to_string()],
                 ),
                 palette.faint,
             ));
         }
         ui.horizontal(|ui| {
-            ui.label("Read at most");
+            ui.label(t("Read at most"));
             ui.add(
                 egui::DragValue::new(&mut self.draft.ocr_max_pages)
                     .range(0..=100_000)
@@ -1199,21 +1236,23 @@ impl SettingsDialog {
                         }
                     }),
             )
-            .on_hover_text("0 reads every page, however long the document.");
-            ui.label("scanned pages of a document");
+            .on_hover_text(t("0 reads every page, however long the document."));
+            ui.label(t("scanned pages of a document"));
         });
         ui.add_space(2.0);
-        let mut line = format!("Read by {}", recognizer.name);
+        let mut line = tf("Read by {}", &[&recognizer.name]);
         if status.ocr.waiting > 0 {
-            line.push_str(&format!(
-                "  \u{B7}  {} waiting",
-                format_count(status.ocr.waiting as u64)
+            line.push_str("  \u{B7}  ");
+            line.push_str(&tf(
+                "{} waiting",
+                &[&format_count(status.ocr.waiting as u64)],
             ));
         }
         if status.ocr.pages_read > 0 {
-            line.push_str(&format!(
-                "  \u{B7}  {} pages read since Anything started",
-                format_count(status.ocr.pages_read)
+            line.push_str("  \u{B7}  ");
+            line.push_str(&tf(
+                "{} pages read since Anything started",
+                &[&format_count(status.ocr.pages_read)],
             ));
         }
         ui.label(small_note(&line, palette.dim));
@@ -1229,7 +1268,7 @@ fn reaches(config: &Config, folder: &str) -> bool {
                 || !folder[root.len()..]
                     .split(std::path::MAIN_SEPARATOR)
                     .any(|part| {
-                        part.starts_with('.') || (cfg!(target_os = "macos") && part == "Library")
+                        part.starts_with('.') || (cfg!(target_os = "macos") && part == t("Library"))
                     }))
     })
 }
@@ -1251,31 +1290,31 @@ impl SettingsDialog {
         state: &mut UiState,
         palette: &Palette,
     ) {
-        section_title(ui, "Search");
+        section_title(ui, t("Search"));
         ui.checkbox(
             &mut state.typo_tolerance,
-            "Try similar words when nothing is found",
+            t("Try similar words when nothing is found"),
         )
-        .on_hover_text(
+        .on_hover_text(t(
             "A search for \u{201C}recieve\u{201D} that finds nothing shows the \
              results for \u{201C}receive\u{201D} instead, and says so. Words in \
              quotes are always searched exactly as typed.",
-        );
+        ));
         ui.add_space(4.0);
         let engine = program.engine;
         let used = *self.used.get_or_insert_with(|| engine.used_count());
         ui.horizontal(|ui| {
-            ui.checkbox(&mut state.favor_used, "Show files I open often first")
-                .on_hover_text(
+            ui.checkbox(&mut state.favor_used, t("Show files I open often first"))
+                .on_hover_text(t(
                     "Among results that match equally well, the ones you opened \
                      from here before come first, the more so the more often and \
                      the more recently. For that the program remembers which \
                      files you opened, showed in their folder or copied. \
                      Switching this off forgets them.",
-                );
+                ));
             if ui
-                .add_enabled(used > 0, egui::Button::new("Forget"))
-                .on_hover_text("Forget which files were opened, now")
+                .add_enabled(used > 0, egui::Button::new(t("Forget")))
+                .on_hover_text(t("Forget which files were opened, now"))
                 .clicked()
             {
                 if let Err(e) = engine.forget_uses() {
@@ -1284,17 +1323,17 @@ impl SettingsDialog {
                 self.used = Some(engine.used_count());
             }
             ui.label(small_note(
-                &remembered(used, "file", "files"),
+                &remembered(used, "1 file remembered", "{} files remembered"),
                 palette.faint,
             ));
         });
         ui.horizontal(|ui| {
-            ui.checkbox(&mut state.remember_searches, "Remember recent searches")
-                .on_hover_text(
+            ui.checkbox(&mut state.remember_searches, t("Remember recent searches"))
+                .on_hover_text(t(
                     "What you searched for is offered again under the search \
                      box (press Up there). Switching this off forgets the \
                      recent searches; the ones you saved stay.",
-                );
+                ));
             // Asked for, and forgotten when the window has seen it: until
             // then the number stands.
             let recent = if self.forget_searches {
@@ -1303,14 +1342,14 @@ impl SettingsDialog {
                 program.recent_searches
             };
             if ui
-                .add_enabled(recent > 0, egui::Button::new("Forget"))
-                .on_hover_text("Forget the recent searches, now")
+                .add_enabled(recent > 0, egui::Button::new(t("Forget")))
+                .on_hover_text(t("Forget the recent searches, now"))
                 .clicked()
             {
                 self.forget_searches = true;
             }
             ui.label(small_note(
-                &remembered(recent, "search", "searches"),
+                &remembered(recent, "1 search remembered", "{} searches remembered"),
                 palette.faint,
             ));
         });
@@ -1321,11 +1360,13 @@ impl SettingsDialog {
     /// The filters: a line for each, with its name and what it lets
     /// through.
     fn filters_section(&mut self, ui: &mut Ui, palette: &Palette) {
-        section_title(ui, "Filters");
+        section_title(ui, t("Filters"));
         ui.label(small_note(
-            "A filter narrows whatever you search for down to a kind of file, \
+            t(
+                "A filter narrows whatever you search for down to a kind of file, \
              or to what is in a folder. Choose one from the list next to the \
              search box.",
+            ),
             palette.dim,
         ));
         ui.add_space(4.0);
@@ -1342,7 +1383,7 @@ impl SettingsDialog {
                 ui.horizontal(|ui| {
                     let name = ui.add(
                         egui::TextEdit::singleline(&mut filter.name)
-                            .hint_text("Name")
+                            .hint_text(t("Name"))
                             .desired_width(130.0),
                     );
                     if name_new && i + 1 == count {
@@ -1360,7 +1401,7 @@ impl SettingsDialog {
                             ui.spacing().interact_size.y,
                         ],
                         egui::TextEdit::singleline(&mut filter.search)
-                            .hint_text("What it lets through, such as ext:mp4;mkv")
+                            .hint_text(t("What it lets through, such as ext:mp4;mkv"))
                             .font(egui::TextStyle::Monospace),
                     );
                     if ui
@@ -1368,7 +1409,7 @@ impl SettingsDialog {
                             icons::symbol_button(ui, Symbol::Up, arrow, false)
                         })
                         .inner
-                        .on_hover_text("Further up in the list")
+                        .on_hover_text(t("Further up in the list"))
                         .clicked()
                     {
                         up = Some(i);
@@ -1378,7 +1419,7 @@ impl SettingsDialog {
                             icons::symbol_button(ui, Symbol::Down, arrow, false)
                         })
                         .inner
-                        .on_hover_text("Further down in the list")
+                        .on_hover_text(t("Further down in the list"))
                         .clicked()
                     {
                         down = Some(i);
@@ -1386,9 +1427,9 @@ impl SettingsDialog {
                     if ui
                         .add_sized(
                             [REMOVE_WIDTH, ui.spacing().interact_size.y],
-                            egui::Button::new("Remove").small(),
+                            egui::Button::new(t("Remove")).small(),
                         )
-                        .on_hover_text("Take this filter off the list")
+                        .on_hover_text(t("Take this filter off the list"))
                         .clicked()
                     {
                         remove = Some(i);
@@ -1396,7 +1437,7 @@ impl SettingsDialog {
                 });
                 if twice {
                     ui.label(small_note(
-                        "Another filter has this name already.",
+                        t("Another filter has this name already."),
                         palette.warning,
                     ));
                 }
@@ -1414,16 +1455,16 @@ impl SettingsDialog {
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button("Add filter").clicked() {
+            if ui.button(t("Add filter")).clicked() {
                 self.filters.push(Filter::default());
                 self.name_new_filter = true;
             }
             if ui
                 .add_enabled(
                     self.filters != filters::standard(),
-                    egui::Button::new("Restore the standard filters"),
+                    egui::Button::new(t("Restore the standard filters")),
                 )
-                .on_hover_text("The filters Anything comes with, and no others")
+                .on_hover_text(t("The filters Anything comes with, and no others"))
                 .clicked()
             {
                 self.filters = filters::standard();
@@ -1431,8 +1472,10 @@ impl SettingsDialog {
         });
         ui.add_space(8.0);
         ui.label(small_note(
-            "What a filter lets through is written like a search, and may be \
+            t(
+                "What a filter lets through is written like a search, and may be \
              anything a search may be:",
+            ),
             palette.dim,
         ));
         egui::Grid::new("filter-examples")
@@ -1448,26 +1491,26 @@ impl SettingsDialog {
                 for (search, meaning) in [
                     (
                         "type:video",
-                        "a kind of file: document, image, audio, video, archive, code, …",
+                        t("a kind of file: document, image, audio, video, archive, code, …"),
                     ),
-                    ("type:audio;video", "several kinds"),
-                    ("ext:mp4;mkv", "only these extensions"),
-                    ("ext:sfv;par;par2", "parity and checksum files"),
-                    ("type:audio ext:!wav", "a kind, but not this extension"),
-                    ("type:image size:>1mb", "pictures larger than 1 MB"),
+                    ("type:audio;video", t("several kinds")),
+                    ("ext:mp4;mkv", t("only these extensions")),
+                    ("ext:sfv;par;par2", t("parity and checksum files")),
+                    ("type:audio ext:!wav", t("a kind, but not this extension")),
+                    ("type:image size:>1mb", t("pictures larger than 1 MB")),
                     (
                         "type:document modified:30d",
-                        "documents changed in the last 30 days",
+                        t("documents changed in the last 30 days"),
                     ),
                     (
                         in_folder,
-                        "only what is in this folder, and in the folders in it",
+                        t("only what is in this folder, and in the folders in it"),
                     ),
                     (
                         in_folders,
-                        "several folders (~ is your home folder; !~/tmp leaves one out)",
+                        t("several folders (~ is your home folder; !~/tmp leaves one out)"),
                     ),
-                    ("folder:", "folders only"),
+                    ("folder:", t("folders only")),
                 ] {
                     ui.label(
                         RichText::new(search)
@@ -1485,16 +1528,16 @@ impl SettingsDialog {
 /// "12 files remembered", "none remembered".
 fn remembered(count: usize, one: &str, many: &str) -> String {
     match count {
-        0 => "none remembered".to_string(),
-        1 => format!("1 {one} remembered"),
-        count => format!("{count} {many} remembered"),
+        0 => t("none remembered").to_string(),
+        1 => t(one).to_string(),
+        count => tf(many, &[&format_count(count as u64)]),
     }
 }
 
 fn appearance_section(ui: &mut Ui, ctx: &egui::Context, state: &mut UiState) {
-    section_title(ui, "Appearance");
+    section_title(ui, t("Appearance"));
     ui.horizontal(|ui| {
-        ui.label("Theme");
+        ui.label(t("Theme"));
         let theme = &mut state.theme;
         egui::ComboBox::from_id_salt("theme")
             .selected_text(theme.label())
@@ -1506,29 +1549,55 @@ fn appearance_section(ui: &mut Ui, ctx: &egui::Context, state: &mut UiState) {
                 }
             });
     });
+    ui.horizontal(|ui| {
+        ui.label(t("Interface language"));
+        let language = &mut state.language;
+        egui::ComboBox::from_id_salt("language")
+            .selected_text(language.label())
+            .show_ui(ui, |ui| {
+                for choice in Language::ALL {
+                    // The words of the list are drawn before the change
+                    // takes effect, so the one that was picked is named in
+                    // the language that is being left. It reads as it
+                    // should from the next frame on, which is the next
+                    // thing that happens.
+                    if ui
+                        .selectable_value(language, choice, choice.label())
+                        .changed()
+                    {
+                        i18n::set(choice);
+                    }
+                }
+            });
+    });
 }
 
 fn index_section(ui: &mut Ui, engine: &Engine, status: &Status, palette: &Palette) {
-    section_title(ui, "Index");
+    section_title(ui, t("Index"));
     ui.label(
-        RichText::new(format!(
+        RichText::new(tf(
             "{} files and folders \u{B7} contents of {} files \u{B7} {} on disk",
-            format_count(status.entries as u64),
-            format_count(status.content_indexed as u64),
-            format_size(status.index_bytes),
+            &[
+                &format_count(status.entries as u64),
+                &format_count(status.content_indexed as u64),
+                &format_size(status.index_bytes),
+            ],
         ))
         .color(palette.dim),
     );
     if status.ocr.waiting > 0 {
         let what = if status.ocr.reader.is_some() {
-            "are waiting for text recognition"
+            t("are waiting for text recognition")
         } else {
-            "are not read yet (see Indexing)"
+            t("are not read yet (see Indexing)")
         };
         ui.label(
             RichText::new(format!(
-                "{} scanned documents and pictures {what}",
-                format_count(status.ocr.waiting as u64)
+                "{} {what}",
+                tf(
+                    "{} scanned documents and pictures",
+                    &[&format_count(status.ocr.waiting as u64)],
+                ),
             ))
             .color(palette.dim),
         );
@@ -1567,7 +1636,7 @@ impl Welcome {
                 self.error = None;
                 self.path.clear();
             }
-            Err(e) => self.error = Some(format!("Cannot add {path}: {e}")),
+            Err(e) => self.error = Some(tf("Cannot add {}: {}", &[path, &e.to_string()])),
         }
     }
 
@@ -1578,15 +1647,15 @@ impl Welcome {
         let ctx = ui.ctx().clone();
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() * 0.16).max(12.0));
-            ui.label(RichText::new("Welcome to Anything").size(28.0).strong());
+            ui.label(RichText::new(t("Welcome to Anything")).size(28.0).strong());
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Find any file in an instant — by its name or by the text inside it.")
+                RichText::new(t("Find any file in an instant — by its name or by the text inside it."))
                     .size(15.0)
                     .color(palette.dim),
             );
             ui.add_space(22.0);
-            ui.label("Choose a folder to index:");
+            ui.label(t("Choose a folder to index:"));
             ui.add_space(6.0);
             let mut chosen: Option<String> = None;
             for (label, path) in &self.suggestions {
@@ -1601,19 +1670,19 @@ impl Welcome {
             if ui
                 .add_enabled(
                     !self.picker.is_open(),
-                    egui::Button::new("Choose another folder…").min_size(egui::vec2(380.0, 34.0)),
+                    egui::Button::new(t("Choose another folder…")).min_size(egui::vec2(380.0, 34.0)),
                 )
                 .clicked()
             {
-                self.picker.open(&ctx, CHOOSE_TO_INDEX, None);
+                self.picker.open(&ctx, t(CHOOSE_TO_INDEX), None);
             }
             ui.add_space(8.0);
             ui.allocate_ui(egui::vec2(380.0, 28.0), |ui| {
                 ui.horizontal(|ui| {
-                    let add = ui.button("Add").clicked();
+                    let add = ui.button(t("Add")).clicked();
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut self.path)
-                            .hint_text("or type a folder path")
+                            .hint_text(t("or type a folder path"))
                             .desired_width(f32::INFINITY),
                     );
                     let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1632,8 +1701,8 @@ impl Welcome {
             ui.add_space(18.0);
             ui.label(
                 RichText::new(
-                    "Indexes PDF, Word, Excel, PowerPoint, OpenDocument, RTF, e-books, web pages, \
-                     plain text and source code.\nYou can add more folders and exclusions later in Settings.",
+                    t("Indexes PDF, Word, Excel, PowerPoint, OpenDocument, RTF, e-books, web pages, \
+                     plain text and source code.\nYou can add more folders and exclusions later in Settings."),
                 )
                 .color(palette.faint)
                 .size(12.5),

@@ -38,6 +38,7 @@ use wayland_client::{event_created_child, Connection, Dispatch, Proxy as _, Queu
 
 use super::{Ended, Progress};
 use crate::fileclip;
+use crate::i18n::t;
 
 /// The left button, as the kernel numbers it.
 const BTN_LEFT: u32 = 0x110;
@@ -189,7 +190,7 @@ impl Listener {
         paths: &[&str],
         progress: Arc<Progress>,
     ) -> Result<(), String> {
-        let unable = || "Files cannot be dragged out of the window here".to_string();
+        let unable = || t("Files cannot be dragged out of the window here").to_string();
         let link = self.link.as_ref().ok_or_else(unable)?;
         let window = surface_of(frame);
         // Held until the compositor has been asked: if the button comes up

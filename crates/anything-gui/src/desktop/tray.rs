@@ -5,6 +5,7 @@
 use ksni::blocking::TrayMethods as _;
 
 use super::{Activation, Command, Desktop};
+use crate::i18n::t;
 use crate::icons;
 
 pub type Handle = ksni::blocking::Handle<AnythingTray>;
@@ -67,7 +68,7 @@ impl ksni::Tray for AnythingTray {
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
             title: "Anything".into(),
-            description: "Find files by name and by content".into(),
+            description: t("Find files by name and by content").into(),
             ..Default::default()
         }
     }
@@ -80,20 +81,20 @@ impl ksni::Tray for AnythingTray {
         use ksni::menu::StandardItem;
         vec![
             StandardItem {
-                label: "Show Anything".into(),
+                label: t("Show Anything").into(),
                 activate: Box::new(|tray: &mut Self| tray.ask(Command::Show { query: None })),
                 ..Default::default()
             }
             .into(),
             StandardItem {
-                label: "Settings\u{2026}".into(),
+                label: t("Settings\u{2026}").into(),
                 activate: Box::new(|tray: &mut Self| tray.ask(Command::Settings)),
                 ..Default::default()
             }
             .into(),
             ksni::MenuItem::Separator,
             StandardItem {
-                label: "Quit".into(),
+                label: t("Quit").into(),
                 activate: Box::new(|tray: &mut Self| tray.desktop.send(Command::Quit)),
                 ..Default::default()
             }

@@ -5,6 +5,8 @@ use std::fmt;
 
 use eframe::egui;
 
+use crate::i18n::{t, tf};
+
 /// The shortcut used unless another one is chosen. (On a Mac the Alt key is
 /// the Option key, and nothing of the system's is on this combination.)
 pub const DEFAULT: &str = "Alt+Shift+Space";
@@ -151,16 +153,17 @@ impl Hotkey {
                     let found = KEYS
                         .iter()
                         .find(|k| k.name.eq_ignore_ascii_case(name))
-                        .ok_or_else(|| format!("\u{201c}{part}\u{201d} is not a key name"))?;
+                        .ok_or_else(|| tf("\u{201c}{}\u{201d} is not a key name", &[part]))?;
                     if key.replace(found).is_some() {
-                        return Err(format!(
-                            "a shortcut has one key besides Ctrl, {ALT_KEY}, Shift and {LOGO_KEY}"
+                        return Err(tf(
+                            "a shortcut has one key besides Ctrl, {}, Shift and {}",
+                            &[ALT_KEY, LOGO_KEY],
                         ));
                     }
                 }
             }
         }
-        hotkey.key = key.ok_or("the shortcut has no key")?;
+        hotkey.key = key.ok_or_else(|| t("the shortcut has no key"))?;
         hotkey.check()?;
         Ok(hotkey)
     }
@@ -174,12 +177,14 @@ impl Hotkey {
         if self.ctrl || alt || self.logo || function_key {
             Ok(())
         } else if cfg!(target_os = "macos") {
-            Err(format!(
-                "add Ctrl or {LOGO_KEY}, or the shortcut would get in the way of typing"
+            Err(tf(
+                "add Ctrl or {}, or the shortcut would get in the way of typing",
+                &[LOGO_KEY],
             ))
         } else {
-            Err(format!(
-                "add Ctrl, {ALT_KEY} or {LOGO_KEY}, or the shortcut would get in the way of typing"
+            Err(tf(
+                "add Ctrl, {} or {}, or the shortcut would get in the way of typing",
+                &[ALT_KEY, LOGO_KEY],
             ))
         }
     }

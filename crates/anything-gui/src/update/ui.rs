@@ -6,6 +6,7 @@ use eframe::egui::{self, RichText, Ui};
 
 use super::feed::Version;
 use super::{News, Offer, Phase, Updater, View};
+use crate::i18n::{t, tf};
 use crate::theme::Palette;
 
 /// Something for the window to do.
@@ -42,14 +43,14 @@ pub fn notice(ui: &mut Ui, updater: &Updater, view: &View, palette: &Palette) ->
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         if let Some(News::NotUpdated(version)) = &view.news {
-            ui.label(RichText::new(format!(
-                "Anything {version} could not be installed; this is still version {}.",
-                Version::current()
+            ui.label(RichText::new(tf(
+                "Anything {} could not be installed; this is still version {}.",
+                &[&version.to_string(), &Version::current().to_string()],
             )));
-            if ui.button("Open the download page").clicked() {
+            if ui.button(t("Open the download page")).clicked() {
                 action = Some(Action::Open(updater.downloads().to_string()));
             }
-            if ui.button("OK").clicked() {
+            if ui.button(t("OK")).clicked() {
                 updater.dismiss_news();
             }
             return;
@@ -59,38 +60,38 @@ pub fn notice(ui: &mut Ui, updater: &Updater, view: &View, palette: &Palette) ->
             Phase::Fetching(offer, received) => {
                 let size = offer.package.as_ref().map_or(0, |package| package.size);
                 ui.spinner();
-                ui.label(format!("Downloading Anything {}", offer.version));
+                ui.label(tf("Downloading Anything {}", &[&offer.version.to_string()]));
                 ui.add(
                     egui::ProgressBar::new(fraction(*received, size))
                         .desired_width(160.0)
                         .show_percentage(),
                 );
-                if ui.button("Cancel").clicked() {
+                if ui.button(t("Cancel")).clicked() {
                     updater.cancel();
                 }
             }
             Phase::Installing(offer) => {
                 ui.spinner();
-                ui.label(format!(
+                ui.label(tf(
                     "Installing Anything {}. It starts again in a moment.",
-                    offer.version
+                    &[&offer.version.to_string()],
                 ));
             }
             Phase::InstallFailed(offer, why) => {
                 ui.label(
-                    RichText::new(format!(
-                        "Anything {} could not be installed: {why}.",
-                        offer.version
+                    RichText::new(tf(
+                        "Anything {} could not be installed: {}.",
+                        &[&offer.version.to_string(), why],
                     ))
                     .color(palette.warning),
                 );
-                if ui.button("Try again").clicked() {
+                if ui.button(t("Try again")).clicked() {
                     updater.install();
                 }
-                if ui.button("Open the download page").clicked() {
+                if ui.button(t("Open the download page")).clicked() {
                     action = Some(Action::Open(updater.downloads().to_string()));
                 }
-                if ui.button("Not now").clicked() {
+                if ui.button(t("Not now")).clicked() {
                     updater.later();
                 }
             }
@@ -103,19 +104,25 @@ pub fn notice(ui: &mut Ui, updater: &Updater, view: &View, palette: &Palette) ->
 
 fn offer_line(ui: &mut Ui, updater: &Updater, offer: &Offer) -> Option<Action> {
     let mut action = None;
-    ui.label(RichText::new(format!("Anything {} is available.", offer.version)).strong());
+    ui.label(
+        RichText::new(tf(
+            "Anything {} is available.",
+            &[&offer.version.to_string()],
+        ))
+        .strong(),
+    );
     offer_buttons(ui, updater, offer, &mut action);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if ui
-            .button("Later")
-            .on_hover_text("Say so again the next time Anything starts.")
+            .button(t("Later"))
+            .on_hover_text(t("Say so again the next time Anything starts."))
             .clicked()
         {
             updater.later();
         }
         if ui
-            .button("Skip this version")
-            .on_hover_text("Say nothing until there is a version after this one.")
+            .button(t("Skip this version"))
+            .on_hover_text(t("Say nothing until there is a version after this one."))
             .clicked()
         {
             updater.skip();
@@ -129,20 +136,20 @@ fn offer_line(ui: &mut Ui, updater: &Updater, offer: &Offer) -> Option<Action> {
 fn offer_buttons(ui: &mut Ui, updater: &Updater, offer: &Offer, action: &mut Option<Action>) {
     if offer.package.is_some() {
         if ui
-            .button("Install and restart")
-            .on_hover_text(
+            .button(t("Install and restart"))
+            .on_hover_text(t(
                 "Fetches the new version, checks that it is the one that was released, \
                  and puts it in place. Anything closes and starts again.",
-            )
+            ))
             .clicked()
         {
             updater.install();
         }
-        if ui.button("What\u{2019}s new").clicked() {
+        if ui.button(t("What\u{2019}s new")).clicked() {
             *action = Some(Action::Open(offer.page.clone()));
         }
     } else if ui
-        .button("Open the download page")
+        .button(t("Open the download page"))
         .on_hover_text(&offer.page)
         .clicked()
     {
@@ -153,7 +160,7 @@ fn offer_buttons(ui: &mut Ui, updater: &Updater, offer: &Offer, action: &mut Opt
 /// "today at 14:02", "on 2 December 2026".
 fn when(seconds: u64) -> String {
     let Some(then) = Local.timestamp_opt(seconds as i64, 0).single() else {
-        return "some time ago".to_string();
+        return t("some time ago").to_string();
     };
     if then.date_naive() == Local::now().date_naive() {
         then.format("today at %H:%M").to_string()
@@ -170,12 +177,12 @@ pub fn settings_section(ui: &mut Ui, updater: &Updater, palette: &Palette) -> Op
 
     let mut automatic = view.automatic;
     if ui
-        .checkbox(&mut automatic, "Look for new versions")
-        .on_hover_text(format!(
+        .checkbox(&mut automatic, t("Look for new versions"))
+        .on_hover_text(tf(
             "Once a day, Anything asks {} which version is the newest. The request says \
              which version of Anything is asking, and nothing else. It is the only thing \
              Anything ever sends anywhere. A new version is installed only when you say so.",
-            updater.host()
+            &[updater.host()],
         ))
         .changed()
     {
@@ -188,7 +195,7 @@ pub fn settings_section(ui: &mut Ui, updater: &Updater, palette: &Palette) -> Op
         if ui
             .add_enabled(
                 !view.looking && !matches!(view.phase, Phase::Fetching(..) | Phase::Installing(..)),
-                egui::Button::new("Look now"),
+                egui::Button::new(t("Look now")),
             )
             .clicked()
         {
@@ -197,25 +204,31 @@ pub fn settings_section(ui: &mut Ui, updater: &Updater, palette: &Palette) -> Op
         let current = Version::current();
         if view.looking {
             ui.spinner();
-            ui.label(small("Looking\u{2026}".to_string(), palette.dim));
+            ui.label(small(t("Looking\u{2026}").to_string(), palette.dim));
             return;
         }
         match &view.phase {
             Phase::Unknown => {
-                ui.label(small(format!("This is version {current}."), palette.dim));
+                ui.label(small(
+                    tf("This is version {}.", &[&current.to_string()]),
+                    palette.dim,
+                ));
             }
             Phase::Newest => {
                 let looked = view.looked_at.map(when).unwrap_or_default();
                 ui.label(small(
-                    format!("Version {current} is the newest. Looked {looked}."),
+                    tf(
+                        "Version {} is the newest. Looked {}.",
+                        &[&current.to_string(), &looked],
+                    ),
                     palette.dim,
                 ));
             }
             Phase::Available(offer) => {
                 ui.label(small(
-                    format!(
-                        "This is version {current}; version {} is available.",
-                        offer.version
+                    tf(
+                        "This is version {}; version {} is available.",
+                        &[&current.to_string(), &offer.version.to_string()],
                     ),
                     palette.good,
                 ));
@@ -224,19 +237,25 @@ pub fn settings_section(ui: &mut Ui, updater: &Updater, palette: &Palette) -> Op
             Phase::Fetching(offer, _) | Phase::Installing(offer) => {
                 ui.spinner();
                 ui.label(small(
-                    format!("Version {} is on its way in.", offer.version),
+                    tf(
+                        "Version {} is on its way in.",
+                        &[&offer.version.to_string()],
+                    ),
                     palette.dim,
                 ));
             }
             Phase::LookFailed(why) => {
                 ui.label(small(
-                    format!("Could not look for a new version: {why}."),
+                    tf("Could not look for a new version: {}.", &[why]),
                     palette.warning,
                 ));
             }
             Phase::InstallFailed(offer, why) => {
                 ui.label(small(
-                    format!("Version {} could not be installed: {why}.", offer.version),
+                    tf(
+                        "Version {} could not be installed: {}.",
+                        &[&offer.version.to_string(), why],
+                    ),
                     palette.warning,
                 ));
             }
@@ -245,19 +264,25 @@ pub fn settings_section(ui: &mut Ui, updater: &Updater, palette: &Palette) -> Op
     if !view.signed {
         ui.add_space(2.0);
         ui.label(small(
-            "This build has no key to tell a genuine release by, so it announces new \
-             versions and leaves installing them to you."
-                .to_string(),
+            t(
+                "This build has no key to tell a genuine release by, so it announces new \
+               versions and leaves installing them to you.",
+            )
+            .to_string(),
             palette.faint,
         ));
     } else if updater.installation().kind().is_none() {
         ui.add_space(2.0);
         let why = if crate::appimage::image().is_some() {
-            "This AppImage is a file, or is in a folder, that you may not change, so \
-             Anything announces new versions and leaves installing them to you."
+            t(
+                "This AppImage is a file, or is in a folder, that you may not change, so \
+               Anything announces new versions and leaves installing them to you.",
+            )
         } else {
-            "This copy of Anything was not installed by its setup program or its \
-             install.sh, so it announces new versions and leaves installing them to you."
+            t(
+                "This copy of Anything was not installed by its setup program or its \
+               install.sh, so it announces new versions and leaves installing them to you.",
+            )
         };
         ui.label(small(why.to_string(), palette.faint));
     }
