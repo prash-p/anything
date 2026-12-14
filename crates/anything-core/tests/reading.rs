@@ -601,6 +601,13 @@ fn a_real_recogniser_reads_the_fixtures() {
         eprintln!("skipped: no text recognition on this computer");
         return;
     };
+    // The fixtures are written in English. Asked for no language the
+    // recogniser reads in the language of the computer, which gives these
+    // pages back as other words ("Reykj avik" from a Chinese one).
+    if recognizer.resolve("en").is_none() {
+        eprintln!("skipped: no English text recognition on this computer");
+        return;
+    }
     let env = env();
     for (name, days) in [
         ("scan.pdf", 6),
@@ -614,6 +621,9 @@ fn a_real_recogniser_reads_the_fixtures() {
         put(&env, name, days);
     }
     let engine = open(&env, Recognition::With(recognizer));
+    let mut config = engine.config();
+    config.ocr_languages = vec!["en".to_string()];
+    engine.set_config(config).unwrap();
     engine.add_root(&root_of(&env)).unwrap();
     assert!(engine.wait_idle(WAIT));
 

@@ -94,6 +94,15 @@ impl Sandbox {
         names.sort();
         names
     }
+
+    /// Read scans in `language` instead of the one this computer reads by
+    /// default.
+    fn read_scans_in(&self, language: &str) {
+        let file = self.data.join("config.json");
+        let mut config = anything_core::config::Config::load(&file);
+        config.ocr_languages = vec![language.to_string()];
+        config.save(&file).unwrap();
+    }
 }
 
 #[test]
@@ -875,14 +884,24 @@ fn scans_and_pictures_are_read() {
     let unread = sandbox.ok(&["extract", "--no-ocr", scan]);
     assert_eq!(unread.trim_matches(|c: char| c.is_whitespace()), "");
 
-    if anything_core::ocr::Recognizer::detect().is_none() {
+    let Some(recognizer) = anything_core::ocr::Recognizer::detect() else {
         eprintln!("skipped: no text recognition on this computer");
         let summary = sandbox.ok(&["index"]);
         assert!(summary.contains("no text recognition found"), "{summary}");
         let status = sandbox.ok(&["status"]);
         assert!(status.contains("no text recognition found"), "{status}");
         return;
+    };
+
+    // The scans are written in English, so ask for English: asked for
+    // nothing, the recogniser reads in the language of the computer and
+    // gives these pages back as other words ("Reykjavik" comes back as
+    // "Reykj avik" from the Chinese recogniser of a Chinese Windows).
+    if recognizer.resolve("en").is_none() {
+        eprintln!("skipped: no English text recognition on this computer");
+        return;
     }
+    sandbox.read_scans_in("en");
 
     let summary = sandbox.ok(&["index"]);
     // Two pages of the scan, one of the mixed document, the note, two
