@@ -929,6 +929,175 @@ fn a_change_the_caller_knows_of_is_applied_without_a_watcher() {
     assert_eq!(all(&engine, "capacitor"), ["design.md", "main.rs"]);
 }
 
+/// A second folder next to the one every test has: films, with a note
+/// among them.
+fn films(env: &Env) -> String {
+    let films = env.docs.with_file_name("films");
+    std::fs::create_dir_all(films.join("2024")).unwrap();
+    for (file, text) in [
+        ("2024/holiday.mkv", "not really a film"),
+        ("2024/credits.txt", "the capacitor was played by a stand-in"),
+        ("list.md", "# Films\nholiday, and the one with the penguins"),
+    ] {
+        std::fs::write(films.join(file), text).unwrap();
+    }
+    films.to_str().unwrap().to_string()
+}
+
+/// A folder is added to be found by name only: said before anything of it
+/// is read, nothing of it is.
+#[test]
+fn a_folder_added_by_name_only_is_not_read() {
+    let env = env();
+    let films = films(&env);
+    let engine = open(&env, false);
+    assert_eq!(engine.add_root_reading(&films, false).unwrap(), films);
+    assert!(engine.wait_idle(WAIT));
+    let status = engine.status();
+    // The folder in it and three files.
+    assert_eq!(status.entries, 4);
+    assert_eq!(status.files_read, 0);
+    assert_eq!(status.content_indexed, 0);
+    assert_eq!(status.content_pending, 0);
+    assert_eq!(
+        names(&engine, "credits", SearchMode::Names),
+        ["credits.txt"]
+    );
+    assert_eq!(all(&engine, "stand-in"), Vec::<String>::new());
+    assert_eq!(all(&engine, "penguins"), Vec::<String>::new());
+    assert_eq!(engine.config().names_only, [films.as_str()]);
+
+    // Next to it a folder whose files are read, as folders are unless it
+    // is said: each as it was added.
+    engine.add_root(&root_of(&env)).unwrap();
+    assert!(engine.wait_idle(WAIT));
+    assert_eq!(all(&engine, "capacitor"), ["design.md", "main.rs"]);
+    assert_eq!(engine.config().names_only, [films.as_str()]);
+    let read = engine.status().files_read;
+    assert!(read > 0);
+
+    // What comes to be in the folder afterwards is not read either: in a
+    // folder that was there, and in a new one.
+    let late = Path::new(&films).join("2024/late.txt");
+    std::fs::write(&late, "a late capacitor").unwrap();
+    std::fs::create_dir_all(Path::new(&films).join("2025")).unwrap();
+    let later = Path::new(&films).join("2025/later.txt");
+    std::fs::write(&later, "a later capacitor").unwrap();
+    engine.paths_changed(vec![late, later.clone()]);
+    wait_for("the new files to be listed", || {
+        names(&engine, "late", SearchMode::Names) == ["late.txt", "later.txt"]
+    });
+    assert!(engine.wait_idle(WAIT));
+    // And a new folder in the other one at the same moment is read.
+    std::fs::create_dir_all(env.docs.join("fresh")).unwrap();
+    std::fs::write(env.docs.join("fresh/new.txt"), "a new capacitor").unwrap();
+    std::fs::create_dir_all(Path::new(&films).join("2026")).unwrap();
+    std::fs::write(
+        Path::new(&films).join("2026/newest.txt"),
+        "the newest capacitor",
+    )
+    .unwrap();
+    engine.paths_changed(vec![env.docs.join("fresh"), Path::new(&films).join("2026")]);
+    wait_for("the new folders to be gone through", || {
+        all(&engine, "capacitor") == ["design.md", "main.rs", "new.txt"]
+            && names(&engine, "newest", SearchMode::Names) == ["newest.txt"]
+    });
+    assert!(engine.wait_idle(WAIT));
+    engine.rescan();
+    assert!(engine.wait_idle(WAIT));
+    assert_eq!(
+        all(&engine, "capacitor"),
+        ["design.md", "main.rs", "new.txt"]
+    );
+    assert_eq!(engine.status().files_read, read + 1);
+    assert_eq!(engine.status().content_pending, 0);
+
+    // It is remembered: the engine that starts next reads nothing of it.
+    drop(engine);
+    let engine = open(&env, false);
+    assert!(engine.wait_idle(WAIT));
+    assert_eq!(engine.config().names_only, [films.as_str()]);
+    // Nor does naming the folder again have it read.
+    engine.add_root(&films).unwrap();
+    assert!(engine.wait_idle(WAIT));
+    assert_eq!(engine.config().names_only, [films.as_str()]);
+    assert_eq!(
+        all(&engine, "capacitor"),
+        ["design.md", "main.rs", "new.txt"]
+    );
+    assert_eq!(
+        names(&engine, "credits", SearchMode::Names),
+        ["credits.txt"]
+    );
+    assert_eq!(engine.status().content_pending, 0);
+}
+
+/// What was said when a folder was added can be said differently later:
+/// its files are read then, or what was read of them goes, and the other
+/// folders are left alone.
+#[test]
+fn a_folder_is_read_after_all_and_found_by_name_only_again() {
+    let env = env();
+    let films = films(&env);
+    let engine = open(&env, false);
+    engine.add_root(&root_of(&env)).unwrap();
+    engine.add_root_reading(&films, false).unwrap();
+    assert!(engine.wait_idle(WAIT));
+    assert_eq!(all(&engine, "capacitor"), ["design.md", "main.rs"]);
+    let read = engine.status().files_read;
+
+    // Read after all: its two files with text in them, and no other file
+    // again.
+    assert_eq!(engine.add_root_reading(&films, true).unwrap(), films);
+    assert!(engine.wait_idle(WAIT));
+    assert!(engine.config().names_only.is_empty());
+    assert_eq!(
+        all(&engine, "capacitor"),
+        ["credits.txt", "design.md", "main.rs"]
+    );
+    assert_eq!(all(&engine, "penguins"), ["list.md"]);
+    assert_eq!(engine.status().files_read, read + 2);
+
+    // By name only again, through the settings this time: what was read
+    // is not found any more, the names are, and the other folder is as it
+    // was.
+    let mut config = engine.config();
+    config.set_reads_contents(&films, false);
+    engine.set_config(config).unwrap();
+    assert!(engine.wait_idle(WAIT));
+    assert_eq!(all(&engine, "capacitor"), ["design.md", "main.rs"]);
+    assert_eq!(all(&engine, "penguins"), Vec::<String>::new());
+    assert_eq!(names(&engine, "list", SearchMode::Names), ["list.md"]);
+    assert_eq!(engine.status().files_read, read + 2);
+    assert_eq!(engine.status().content_pending, 0);
+
+    // Saying the same again changes nothing and goes through nothing.
+    let changes = engine.change_count();
+    engine.add_root_reading(&films, false).unwrap();
+    assert!(engine.wait_idle(WAIT));
+    assert_eq!(engine.change_count(), changes);
+
+    // Removed and added again, the folder is read: by name only went with
+    // it.
+    engine.remove_root(&films).unwrap();
+    assert!(engine.wait_idle(WAIT));
+    assert!(engine.config().names_only.is_empty());
+    engine.add_root(&films).unwrap();
+    assert!(engine.wait_idle(WAIT));
+    assert_eq!(
+        all(&engine, "capacitor"),
+        ["credits.txt", "design.md", "main.rs"]
+    );
+
+    // Where no contents are read at all, none are, whatever the folder.
+    let mut config = engine.config();
+    config.index_contents = false;
+    engine.set_config(config).unwrap();
+    assert!(engine.wait_idle(WAIT));
+    assert_eq!(all(&engine, "capacitor"), Vec::<String>::new());
+    assert_eq!(engine.status().content_indexed, 0);
+}
+
 /// When the file table was last written to disk.
 fn table_written(env: &Env) -> Option<std::time::SystemTime> {
     let file = DataPaths::in_dir(&env.home).table_file();

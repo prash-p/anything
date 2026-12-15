@@ -221,6 +221,14 @@ start. Searching works straight away: file names appear first, and content
 results fill in while the text of your documents is being read (the status
 bar shows the progress).
 
+A folder with nothing in it whose text you would search for — films,
+photos, the backup of another computer — need not be read: untick **Read
+file contents** before you choose it, and its files are found by name
+only. Nothing of them is read then, from the first moment on. It is said
+folder by folder, so the documents next to it are read all the same, and
+it can be changed later in the settings, where every indexed folder has a
+**Contents** box.
+
 Folders of OneDrive, Google Drive, iCloud Drive or Dropbox can be among
 them. Files that these keep online are found by name without being
 downloaded, and can be read without staying on the disk; see [Cloud
@@ -576,10 +584,16 @@ place of `Ctrl` in this table and `Option` that of `Alt`; `⌘H`, `⌘M` and
 The settings have four pages: **Folders**, **Indexing**, **Filters** and
 **General**.
 
-- **Indexed folders** — add or remove folders at any time.
+- **Indexed folders** — add or remove folders at any time. **Read file
+  contents**, under the list, is for the folder you add: without it the
+  files of that folder are found by name only and none of them is read.
+  **Contents**, next to each folder, changes that afterwards: ticked, its
+  files are read; unticked, what was read of them is given up. The other
+  folders are left as they are.
 - **Excluded folders** — folders inside those that are left out, with
   everything in them; see [Excluded folders](#excluded-folders).
-- **Index the text inside files** — switch off to index names only.
+- **Index the text inside files** — switch off to index names only, in
+  every folder. (For one folder, see **Indexed folders** above.)
 - **Also try files of unknown type as plain text** — on by default; binary
   files are recognised and skipped.
 - **Skip the contents of files larger than …** — larger files are still found
@@ -1085,6 +1099,7 @@ anything-cli filters add Parity 'ext:sfv;par;par2'   # add one of your own, or c
 anything-cli filters add Films 'folder:/mnt/video' 'ext:avi;mkv'   # a filter for what is in a folder
 anything-cli status                          # what is indexed
 anything-cli roots                           # list, add or remove indexed folders
+anything-cli roots add /mnt/video --names-only   # add a folder to be found by name only: nothing in it is read; `--contents` has it read after all
 anything-cli exclude add ~/Documents/Archive # leave a folder out of the index, with everything in it
 anything-cli exclude                         # list the excluded folders; `exclude remove` indexes one again
 anything-cli index ~ --exclude ~/Downloads   # add a folder, leaving one in it out from the start

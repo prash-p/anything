@@ -1,5 +1,29 @@
 # What changed
 
+## 0.9.0
+
+- **A folder can be added to be found by name only.** Where a folder is
+  added there is a tick box now, **Read file contents**: on the first
+  screen, and in **Settings → Folders** under the list. Unticked, the
+  files of that folder are found by their names and nothing of them is
+  read — not for a moment: until now a folder was read from the instant
+  it was chosen, and the only way to stop that was a setting for all
+  folders, found afterwards.
+  - It is said folder by folder. A drive of films next to a folder of
+    documents: the one by name, the other read.
+  - It can be changed later: every folder in **Settings → Folders** has a
+    **Contents** box. Ticked, the files of that folder are read; unticked,
+    what was read of them is given up. Only that folder is gone through
+    again.
+  - On the command line: `anything-cli roots add <folder> --names-only`,
+    and `--contents` to have a folder read after all. `anything-cli
+    status` says which folders are indexed by name only. A folder that is
+    named again without either stays as it is.
+  - **Index the text inside files** (Settings → Indexing) is what it was:
+    switched off, no folder is read.
+  - On a removable drive the setting goes along with the folder when the
+    drive has another letter.
+
 ## 0.8.2
 
 - **The index was written to disk again and again, for as long as the

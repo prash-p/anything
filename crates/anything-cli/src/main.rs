@@ -122,7 +122,19 @@ enum Command {
 #[derive(Subcommand)]
 enum RootsAction {
     /// Add a folder
-    Add { path: String },
+    Add {
+        path: String,
+        /// Find the files of this folder by name only: read nothing of
+        /// their contents. For a folder that is indexed already, what was
+        /// read of it is given up
+        #[arg(long, conflicts_with = "contents")]
+        names_only: bool,
+        /// Read the contents of this folder's files, as is done unless
+        /// `--names-only` was said: for a folder that is indexed by name
+        /// only, to have it read after all
+        #[arg(long)]
+        contents: bool,
+    },
     /// Remove a folder and everything indexed under it
     Remove { path: String },
 }
@@ -825,7 +837,11 @@ fn cmd_status(paths: DataPaths) -> CmdResult {
     }
     for (i, root) in config.roots.iter().enumerate() {
         let label = if i == 0 { "Folders:" } else { "" };
-        println!("{label:<15} {root}");
+        if config.index_contents && config.names_only.contains(root) {
+            println!("{label:<15} {root}  (by name only)");
+        } else {
+            println!("{label:<15} {root}");
+        }
     }
     for (i, folder) in config.excluded_folders.iter().enumerate() {
         let label = if i == 0 { "Left out:" } else { "" };
@@ -1036,11 +1052,24 @@ fn cmd_roots(paths: DataPaths, action: Option<RootsAction>) -> CmdResult {
             }
             let interrupted = install_interrupt_flag();
             match action {
-                RootsAction::Add { path } => {
-                    let root = engine
-                        .add_root(&path)
-                        .map_err(|e| format!("cannot add {path}: {e}"))?;
-                    eprintln!("indexing {root}");
+                RootsAction::Add {
+                    path,
+                    names_only,
+                    contents,
+                } => {
+                    // Said neither way, a folder that is indexed already
+                    // stays as it is.
+                    let added = if names_only || contents {
+                        engine.add_root_reading(&path, contents)
+                    } else {
+                        engine.add_root(&path)
+                    };
+                    let root = added.map_err(|e| format!("cannot add {path}: {e}"))?;
+                    if engine.config().names_only.contains(&root) {
+                        eprintln!("indexing {root} by name only");
+                    } else {
+                        eprintln!("indexing {root}");
+                    }
                 }
                 RootsAction::Remove { path } => {
                     engine.remove_root(&path).map_err(|e| e.to_string())?;

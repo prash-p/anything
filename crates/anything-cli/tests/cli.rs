@@ -590,6 +590,63 @@ fn names_only_index_skips_contents() {
 
 /// Files that cloud storage keeps online: what the engine does with them
 /// has tests of its own, with a cloud to go with them; here, the command.
+/// One folder by name only, said as it is added, next to one that is
+/// read; and said differently later.
+#[test]
+fn a_folder_is_added_by_name_only() {
+    let sandbox = Sandbox::new();
+    let films = sandbox.docs.with_file_name("films");
+    std::fs::create_dir_all(&films).unwrap();
+    std::fs::write(
+        films.join("credits.txt"),
+        "The walrus was played by a stand-in.",
+    )
+    .unwrap();
+    let films = films.to_str().unwrap();
+
+    let added = sandbox.run(&["roots", "add", films, "--names-only"]);
+    assert!(added.status.success());
+    let said = String::from_utf8_lossy(&added.stderr);
+    assert!(said.contains("by name only"), "{said}");
+    assert_eq!(sandbox.names(&["-n", "credits"]), ["credits.txt"]);
+    assert!(sandbox.names(&["-c", "stand-in"]).is_empty());
+    let status = sandbox.ok(&["status"]);
+    assert!(
+        status.contains(&format!("{films}  (by name only)")),
+        "{status}"
+    );
+
+    // The other folder is read, as folders are.
+    sandbox.index();
+    assert_eq!(sandbox.names(&["-c", "walrus"]), ["Meeting Notes 2024.txt"]);
+    let status = sandbox.ok(&["status"]);
+    assert!(
+        !status.contains(&format!("{}  (by name only)", sandbox.docs.display())),
+        "{status}"
+    );
+
+    // Named again without a word about it, the folder stays as it is.
+    sandbox.ok(&["index", films]);
+    sandbox.ok(&["roots", "add", films]);
+    assert_eq!(sandbox.names(&["-c", "walrus"]), ["Meeting Notes 2024.txt"]);
+    assert!(sandbox.ok(&["status"]).contains("(by name only)"));
+
+    // Read after all, and by name only once more.
+    sandbox.ok(&["roots", "add", films, "--contents"]);
+    assert_eq!(
+        sandbox.names(&["-c", "walrus"]),
+        ["Meeting Notes 2024.txt", "credits.txt"]
+    );
+    assert!(!sandbox.ok(&["status"]).contains("(by name only)"));
+    sandbox.ok(&["roots", "add", films, "--names-only"]);
+    assert_eq!(sandbox.names(&["-c", "walrus"]), ["Meeting Notes 2024.txt"]);
+    assert_eq!(sandbox.names(&["-n", "credits"]), ["credits.txt"]);
+
+    // Both at once is not something to say.
+    let both = sandbox.run(&["roots", "add", films, "--names-only", "--contents"]);
+    assert!(!both.status.success());
+}
+
 #[test]
 fn reading_online_files_is_turned_on_and_off() {
     let sandbox = Sandbox::new();

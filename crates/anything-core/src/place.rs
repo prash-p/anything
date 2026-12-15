@@ -173,7 +173,11 @@ pub fn follow(
             *root = to;
         }
     }
-    for folder in &mut config.excluded_folders {
+    for folder in config
+        .excluded_folders
+        .iter_mut()
+        .chain(&mut config.names_only)
+    {
         if let Some(to) = along(folder) {
             *folder = to;
         }
@@ -430,6 +434,10 @@ mod tests {
         ];
         config.exclude.push("/media/ann/STICK/Photos/*.tmp".into());
         config.exclude.push("/home/ann/Documents/*.tmp".into());
+        config.names_only = vec![
+            "/media/ann/STICK/Photos".into(),
+            "/media/ann/STICK/Music".into(),
+        ];
         let moved = Move {
             from: "/media/ann".into(),
             to: "/run/media/ben".into(),
@@ -465,6 +473,11 @@ mod tests {
                 "/run/media/ben/STICK/Photos/*.tmp",
                 "/home/ann/Documents/*.tmp"
             ]
+        );
+        // Found by name only where it was, it is where it is now.
+        assert_eq!(
+            config.names_only,
+            vec!["/media/ann/STICK/Music", "/run/media/ben/STICK/Photos"]
         );
         assert_eq!(
             along(&followed, "/media/ann/STICK/Photos/2024/a.jpg", UNIX),
