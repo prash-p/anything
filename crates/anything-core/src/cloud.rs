@@ -28,7 +28,9 @@
 //!   lock that gives way to any other program that opens the file), or,
 //!   where that is not to be had, by marking the file as not needed here
 //!   (what `attrib +U` and "Free up space" in the Explorer do), which
-//!   the provider acts on a moment later.
+//!   the provider acts on a moment later. These functions are given a
+//!   long path with `\\?\` in front, as `std::fs` gives it, or they do
+//!   not find the file.
 //!
 //!   Google Drive for desktop does not go through that filter. What it
 //!   streams is on a drive of its own (`G:`), and nothing about a file
@@ -72,6 +74,36 @@ const RELEASE_PATIENCE: Duration = Duration::from_secs(20);
 /// By how much the date of a file may differ after it was read for it to
 /// count as the same file.
 const MTIME_SLACK_NS: i64 = 1_000_000;
+/// A path this long (in UTF-16, with its NUL) is found by the functions of
+/// Windows only with `\\?\` in front, unless the computer is set to allow
+/// long paths, which few are: `MAX_PATH` is 260, and some functions stop
+/// at 248. The same bound as that of `std::fs`, which puts the prefix in
+/// front of such paths itself.
+#[cfg(windows)]
+const LONG_PATH: usize = 248;
+
+/// The `\\?\` form of an absolute Windows path, in UTF-16 without the NUL,
+/// as `std::fs` makes it: `C:\a` is `\\?\C:\a`, `\\server\share\a` is
+/// `\\?\UNC\server\share\a`, `\\.\C:\a` is `\\?\C:\a`. A path that has the
+/// prefix already, or is none of these, is left as it is. The prefix also
+/// stops Windows from tidying the path (`/` for `\`, `.` and `..`, dots and
+/// spaces at the end of a name), so it goes in front of one that has been
+/// tidied: what [`std::path::absolute`] gives.
+#[cfg(any(windows, test))]
+fn verbatim(absolute: &[u16]) -> Vec<u16> {
+    const SEP: u16 = b'\\' as u16;
+    const QUERY: u16 = b'?' as u16;
+    const DOT: u16 = b'.' as u16;
+    const COLON: u16 = b':' as u16;
+    let (prefix, rest) = match absolute {
+        [SEP, SEP, QUERY, SEP, ..] | [SEP, QUERY, QUERY, SEP, ..] => ("", absolute),
+        [_, COLON, SEP, ..] => (r"\\?\", absolute),
+        [SEP, SEP, DOT, SEP, rest @ ..] => (r"\\?\", rest),
+        [SEP, SEP, rest @ ..] => (r"\\?\UNC\", rest),
+        _ => ("", absolute),
+    };
+    prefix.encode_utf16().chain(rest.iter().copied()).collect()
+}
 
 /// What a system does about files that are kept online. The engine uses
 /// the system's own ([`system`]); tests bring a stand-in.
@@ -815,8 +847,21 @@ mod sys {
             .as_ref()
     }
 
+    /// A path for the functions of Windows, ending in a NUL. A long one
+    /// gets `\\?\` in front, as `std::fs` gives it: without it, Windows
+    /// answers that "the system cannot find the path specified" about a
+    /// file that `std::fs` has just read. (A folder of OneDrive for work
+    /// or school, `OneDrive - <organisation>`, makes many such paths.)
     fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain(Some(0)).collect()
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        if wide.len() >= super::LONG_PATH {
+            if let Ok(absolute) = std::path::absolute(path) {
+                let absolute: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+                wide = super::verbatim(&absolute);
+                wide.push(0);
+            }
+        }
+        wide
     }
 
     /// What became of an attempt to turn the file into a placeholder
@@ -1056,6 +1101,47 @@ mod sys {
             use std::os::windows::fs::MetadataExt;
             let attributes = std::fs::metadata(&file).unwrap().file_attributes();
             assert_eq!(attributes & (ATTRIBUTE_PINNED | ATTRIBUTE_UNPINNED), 0);
+        }
+
+        /// Deeper than `MAX_PATH`, as so much of a folder of OneDrive for
+        /// work is. This test has no manifest that asks for long paths, so
+        /// Windows finds such a path only with `\\?\` in front, whatever
+        /// the computer is set to.
+        #[test]
+        fn a_long_path_is_found_where_std_finds_it() {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut dir = tmp.path().to_path_buf();
+            while dir.as_os_str().len() < 300 {
+                dir.push("OneDrive - A Firm With A Long Name");
+            }
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("a.txt");
+            std::fs::write(&file, "stays").unwrap();
+
+            let given = String::from_utf16(&wide(&file)).unwrap();
+            assert!(given.starts_with(r"\\?\"), "{given}");
+            assert!(given.ends_with("\\a.txt\0"), "{given}");
+            // A short one is given as it is.
+            let short = tmp.path().join("b.txt");
+            assert_eq!(
+                String::from_utf16(&wide(&short)).unwrap(),
+                format!("{}\0", short.display())
+            );
+
+            // Asked to give it back, Windows answers about the file, as for
+            // any ordinary file: until 0.9.1 the answer was "The system
+            // cannot find the path specified. (os error 3)", which stopped
+            // all fetching from the folder.
+            let answer = release(&file);
+            assert!(
+                matches!(answer, Ok(Released::Wanted(_))),
+                "an ordinary file with a long path: {answer:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "stays");
+            use std::os::windows::fs::MetadataExt;
+            let attributes = std::fs::metadata(&file).unwrap().file_attributes();
+            assert_eq!(attributes & (ATTRIBUTE_PINNED | ATTRIBUTE_UNPINNED), 0);
+            assert!(free_space(&dir).is_some_and(|free| free > 0));
         }
     }
 }
@@ -1665,6 +1751,32 @@ mod tests {
         assert_eq!(left_in(&env.copies), ["other"]);
         // And no folder is no trouble.
         recover(&env.cloud, &env.copies.join("none"));
+    }
+
+    #[test]
+    fn long_windows_paths_get_the_prefix_that_std_gives_them() {
+        let verbatim = |path: &str| {
+            let units: Vec<u16> = path.encode_utf16().collect();
+            String::from_utf16(&verbatim(&units)).unwrap()
+        };
+        assert_eq!(
+            verbatim(r"C:\Users\me\OneDrive - Firm\a.txt"),
+            r"\\?\C:\Users\me\OneDrive - Firm\a.txt"
+        );
+        assert_eq!(
+            verbatim(r"\\server\share\a.txt"),
+            r"\\?\UNC\server\share\a.txt"
+        );
+        assert_eq!(verbatim(r"\\.\C:\a.txt"), r"\\?\C:\a.txt");
+        // Already in that form, or in no form that has one: as it is.
+        assert_eq!(verbatim(r"\\?\C:\a.txt"), r"\\?\C:\a.txt");
+        assert_eq!(
+            verbatim(r"\\?\UNC\server\share\a.txt"),
+            r"\\?\UNC\server\share\a.txt"
+        );
+        assert_eq!(verbatim(r"\??\C:\a.txt"), r"\??\C:\a.txt");
+        assert_eq!(verbatim(r"a\b.txt"), r"a\b.txt");
+        assert_eq!(verbatim(""), "");
     }
 
     #[test]
