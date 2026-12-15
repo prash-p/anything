@@ -71,6 +71,26 @@ impl FolderPicker {
 /// What the dialog for a folder to index is called, and the one for a
 /// folder to leave out.
 const CHOOSE_TO_INDEX: &str = "Choose a folder to index";
+/// The tick box that goes with adding a folder.
+const READ_CONTENTS: &str = "Read file contents";
+const READ_CONTENTS_HINT: &str = "Read the text inside the files of the folder, so that they \
+     are found by what is in them as well.\n\nWithout this its files are found by name only, \
+     and nothing of them is read.";
+/// Why the tick box cannot be used, where it cannot.
+const NO_CONTENTS_HINT: &str = "No file contents are read at all: \
+     Indexing → Index the text inside files is switched off.";
+
+/// The tick box for reading the contents of a folder's files. Where no
+/// contents are read at all it shows what the folder is set to, and cannot
+/// be changed.
+fn read_contents_box(ui: &mut Ui, read: &mut bool, label: &str, at_all: bool) -> egui::Response {
+    let response = ui.add_enabled(at_all, egui::Checkbox::new(read, label));
+    if at_all {
+        response.on_hover_text(READ_CONTENTS_HINT)
+    } else {
+        response.on_disabled_hover_text(NO_CONTENTS_HINT)
+    }
+}
 const CHOOSE_TO_EXCLUDE: &str = "Choose a folder to exclude";
 
 /// How wide the button is that takes a filter off the list.
@@ -125,6 +145,9 @@ pub struct SettingsDialog {
     draft: Config,
     excludes: String,
     new_root: String,
+    /// Are the contents of the files read in the folder that is added
+    /// next?
+    new_reads_contents: bool,
     /// A folder to leave out, as far as it is typed.
     new_excluded: String,
     error: Option<String>,
@@ -170,6 +193,7 @@ impl SettingsDialog {
             draft: Config::default(),
             excludes: String::new(),
             new_root: String::new(),
+            new_reads_contents: true,
             new_excluded: String::new(),
             error: None,
             picker: FolderPicker::default(),
@@ -226,6 +250,7 @@ impl SettingsDialog {
         self.draft = engine.config();
         self.excludes = self.draft.exclude.join("\n");
         self.new_root.clear();
+        self.new_reads_contents = true;
         self.new_excluded.clear();
         self.error = None;
         self.open = true;
@@ -297,7 +322,10 @@ impl SettingsDialog {
                 // Asked for by name, it is indexed: it cannot be left out
                 // as well.
                 self.draft.excluded_folders.retain(|folder| *folder != root);
+                // A folder that is on the list is read as the list says.
                 if !self.draft.roots.contains(&root) {
+                    self.draft
+                        .set_reads_contents(&root, self.new_reads_contents);
                     self.draft.roots.push(root);
                 }
                 self.new_root.clear();
@@ -696,6 +724,8 @@ impl SettingsDialog {
     ) {
         section_title(ui, "Indexed folders");
         let mut remove = None;
+        let mut reading = None;
+        let contents_at_all = self.draft.index_contents;
         if self.draft.roots.is_empty() {
             ui.label(RichText::new("No folders yet. Add one below.").color(palette.dim));
         }
@@ -707,6 +737,10 @@ impl SettingsDialog {
                     .clicked()
                 {
                     remove = Some(i);
+                }
+                let mut read = !self.draft.names_only.contains(root);
+                if read_contents_box(ui, &mut read, "Contents", contents_at_all).changed() {
+                    reading = Some((i, read));
                 }
                 let missing = status.missing_roots.contains(root);
                 let text = RichText::new(root).color(if missing {
@@ -722,8 +756,14 @@ impl SettingsDialog {
                 }
             });
         }
+        if let Some((i, read)) = reading {
+            let root = self.draft.roots[i].clone();
+            self.draft.set_reads_contents(&root, read);
+        }
         if let Some(i) = remove {
-            self.draft.roots.remove(i);
+            // What was said of it goes with it.
+            let root = self.draft.roots.remove(i);
+            self.draft.set_reads_contents(&root, true);
         }
         ui.horizontal(|ui| {
             let browse = ui
@@ -743,6 +783,20 @@ impl SettingsDialog {
                 let path = self.new_root.clone();
                 self.add_root(&path);
             }
+        });
+        // Said before the folder is added, so that nothing of it is read
+        // that is not wanted.
+        ui.horizontal(|ui| {
+            read_contents_box(
+                ui,
+                &mut self.new_reads_contents,
+                READ_CONTENTS,
+                contents_at_all,
+            );
+            ui.label(small_note(
+                "for the folder you add; without it, its files are found by name only",
+                palette.dim,
+            ));
         });
         self.cloud_folders_offer(ui, palette);
     }
@@ -1546,6 +1600,8 @@ fn index_section(ui: &mut Ui, engine: &Engine, status: &Status, palette: &Palett
 /// The screen shown until the first folder is added.
 pub struct Welcome {
     path: String,
+    /// Are the contents of the files read in the folder that is chosen?
+    read_contents: bool,
     error: Option<String>,
     picker: FolderPicker,
     suggestions: Vec<(String, String)>,
@@ -1555,6 +1611,7 @@ impl Welcome {
     pub fn new() -> Welcome {
         Welcome {
             path: String::new(),
+            read_contents: true,
             error: None,
             picker: FolderPicker::default(),
             suggestions: platform::suggested_folders(),
@@ -1562,7 +1619,7 @@ impl Welcome {
     }
 
     fn add(&mut self, engine: &Engine, path: &str) {
-        match engine.add_root(path) {
+        match engine.add_root_reading(path, self.read_contents) {
             Ok(_) => {
                 self.error = None;
                 self.path.clear();
@@ -1581,12 +1638,23 @@ impl Welcome {
             ui.label(RichText::new("Welcome to Anything").size(28.0).strong());
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Find any file in an instant — by its name or by the text inside it.")
-                    .size(15.0)
-                    .color(palette.dim),
+                RichText::new(
+                    "Find any file in an instant — by its name or by the text inside it.",
+                )
+                .size(15.0)
+                .color(palette.dim),
             );
             ui.add_space(22.0);
             ui.label("Choose a folder to index:");
+            ui.add_space(6.0);
+            // Before the folders to choose from: choosing one starts the
+            // indexing.
+            read_contents_box(
+                ui,
+                &mut self.read_contents,
+                READ_CONTENTS,
+                engine.config().index_contents,
+            );
             ui.add_space(6.0);
             let mut chosen: Option<String> = None;
             for (label, path) in &self.suggestions {
@@ -1616,7 +1684,8 @@ impl Welcome {
                             .hint_text("or type a folder path")
                             .desired_width(f32::INFINITY),
                     );
-                    let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let entered =
+                        edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if (add || entered) && !self.path.trim().is_empty() {
                         chosen = Some(self.path.clone());
                     }
@@ -1632,8 +1701,9 @@ impl Welcome {
             ui.add_space(18.0);
             ui.label(
                 RichText::new(
-                    "Indexes PDF, Word, Excel, PowerPoint, OpenDocument, RTF, e-books, web pages, \
-                     plain text and source code.\nYou can add more folders and exclusions later in Settings.",
+                    "Reads PDF, Word, Excel, PowerPoint, OpenDocument, RTF, e-books, web pages, \
+                     plain text and source code; without their contents, files are found by name.\n\
+                     You can add more folders and exclusions later in Settings.",
                 )
                 .color(palette.faint)
                 .size(12.5),

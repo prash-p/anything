@@ -700,13 +700,34 @@ impl Engine {
         }
     }
 
-    /// Add a folder to the index. Returns its normalised path.
+    /// Add a folder to the index. Returns its normalised path. The
+    /// contents of its files are read; a folder that is indexed already
+    /// stays as it is, found by name only if that is what was said of it.
     pub fn add_root(&self, path: &str) -> io::Result<String> {
         self.ensure_writable()?;
         let root = normalize_root(path)?;
         let mut config = self.config();
         if !config.roots.contains(&root) {
             config.roots.push(root.clone());
+            self.set_config(config)?;
+        }
+        Ok(root)
+    }
+
+    /// Add a folder to the index, saying whether the contents of its files
+    /// are read or its files are found by name only: said here, nothing is
+    /// read that is not wanted. For a folder that is indexed already it is
+    /// changed to what is said. Returns the normalised path.
+    pub fn add_root_reading(&self, path: &str, read_contents: bool) -> io::Result<String> {
+        self.ensure_writable()?;
+        let root = normalize_root(path)?;
+        let mut config = self.config();
+        let by_name = config.names_only.contains(&root);
+        if !config.roots.contains(&root) || by_name == read_contents {
+            if !config.roots.contains(&root) {
+                config.roots.push(root.clone());
+            }
+            config.set_reads_contents(&root, read_contents);
             self.set_config(config)?;
         }
         Ok(root)
@@ -2150,6 +2171,16 @@ impl Coordinator {
             || old.reads_pictures() != new.reads_pictures()
             || old.max_file_size_mb != new.max_file_size_mb;
         let roots_removed = old.roots.iter().any(|r| !new.roots.contains(r));
+        // Folders whose files are read now and were found by name only, or
+        // the other way round: these are gone through again, and no other.
+        let reading_changed: Vec<&String> = new
+            .roots
+            .iter()
+            .filter(|root| {
+                old.roots.contains(root)
+                    && old.names_only.contains(root) != new.names_only.contains(root)
+            })
+            .collect();
 
         if policy_changed || roots_removed {
             // Whatever is being scanned was started under the old rules.
@@ -2157,6 +2188,15 @@ impl Coordinator {
                 scan.cancel.store(true, Ordering::Relaxed);
             }
             self.scan_queue.clear();
+        } else if self
+            .scan
+            .as_ref()
+            .is_some_and(|scan| scan.root.is_some() && reading_changed.contains(&&scan.label))
+        {
+            // So was the scan of a folder that is read differently now.
+            if let Some(scan) = self.scan.take() {
+                scan.cancel.store(true, Ordering::Relaxed);
+            }
         }
 
         // Watching.
@@ -2240,6 +2280,7 @@ impl Coordinator {
             let scan = policy_changed
                 || roots_removed
                 || switched_on
+                || reading_changed.contains(&root)
                 || (is_new && (asked || self.due_at_start(root)));
             if scan {
                 self.queue_root(root.clone(), asked && !switched_on);
@@ -2637,9 +2678,21 @@ impl Coordinator {
                     }
                     (path.clone(), Some(root), vec![path])
                 }
-                ScanTask::Subtrees(paths) => {
-                    let label = paths.first().cloned().unwrap_or_default();
-                    (label, None, paths)
+                ScanTask::Subtrees(mut paths) => {
+                    // One walk has one policy: folders whose files are
+                    // read are not gone through together with folders
+                    // whose files are found by name only.
+                    let read = paths
+                        .first()
+                        .is_some_and(|path| self.config.reads_contents_in(path));
+                    let (now, later): (Vec<String>, Vec<String>) = paths
+                        .drain(..)
+                        .partition(|path| self.config.reads_contents_in(path) == read);
+                    if !later.is_empty() {
+                        self.scan_queue.push_front(ScanTask::Subtrees(later));
+                    }
+                    let label = now.first().cloned().unwrap_or_default();
+                    (label, None, now)
                 }
             };
             let (tx, rx) = bounded::<Listing>(512);
@@ -2647,7 +2700,7 @@ impl Coordinator {
             let excluder = self.excluder.clone();
             // A cloud folder may have been mounted since the last look.
             self.cloud.refresh();
-            let options = self.walk_options.clone();
+            let options = self.walk_options_in(&label);
             let watcher = self.watcher.clone();
             let thread_cancel = cancel.clone();
             let spawned = std::thread::Builder::new()
@@ -2890,6 +2943,15 @@ impl Coordinator {
         }
     }
 
+    /// The policy for what is listed in `folder`, an indexed folder or
+    /// something in one: that of the configuration, and names alone where
+    /// the indexed folder is one whose contents are not read.
+    fn walk_options_in(&self, folder: &str) -> WalkOptions {
+        let mut options = self.walk_options.clone();
+        options.index_contents = self.config.reads_contents_in(folder);
+        options
+    }
+
     /// Is `path` (a directory below `root`) outside of what gets indexed?
     fn is_skipped(&self, path: &str, root: &str) -> bool {
         if self.excluder.is_path_excluded(path, root) {
@@ -2919,7 +2981,7 @@ impl Coordinator {
             if self.is_skipped(&dir, root) {
                 continue;
             }
-            let listing = read_listing(&dir, &self.excluder, &self.walk_options);
+            let listing = read_listing(&dir, &self.excluder, &self.walk_options_in(&dir));
             match listing.error {
                 None => listings.push(listing),
                 Some(io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {

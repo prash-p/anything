@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "anything"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "anything-core",
  "arboard",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "anything-cli"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "anstream",
  "anstyle",
@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "anything-core"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "chardetng",
  "chrono",

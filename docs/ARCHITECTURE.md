@@ -206,6 +206,16 @@ One coordinator thread owns all index changes and is driven by channels.
    watch of Windows and macOS reports the program's own writes there, and
    every save of the table would be the reason for the next.
 
+Whether the contents of a file are read is decided while listing as well,
+and folder by folder: an indexed folder can be one whose files are found
+by name only (`names_only` in the configuration, said when the folder is
+added). A walk has one policy, so a scan of such a folder, and the
+re-listing of a directory in it, are given the policy with reading
+switched off, and its files get no kind to be read as; nothing later in
+the pipeline has to know. When that is changed for a folder, that folder
+is gone through again and no other: its files become pending, or what was
+read of them is deleted.
+
 What is left out is decided while listing (`walk.rs`, `config.rs`): the
 folders of the system, what the settings exclude, and what the system marks
 as hidden — a leading dot, the hidden attribute on Windows, the Finder's

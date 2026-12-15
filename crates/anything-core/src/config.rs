@@ -25,10 +25,16 @@ pub struct Config {
     /// the patterns in `exclude`, an entry is one folder, taken as it is
     /// written: a `*` in it is a character of its name.
     pub excluded_folders: Vec<String>,
+    /// Those of `roots` whose files are found by name only: their contents
+    /// are not read, whatever `index_contents` says. It is said when the
+    /// folder is added, before anything of it is read, and can be changed
+    /// afterwards.
+    pub names_only: Vec<String>,
     /// Index hidden files and folders (dot-files; hidden/system on Windows;
     /// hidden from the Finder on macOS).
     pub index_hidden: bool,
-    /// Index file contents (otherwise only names).
+    /// Index file contents (otherwise only names). Folders in `names_only`
+    /// are the exception where this is on; where it is off there is none.
     pub index_contents: bool,
     /// Try to read files with unrecognised extensions as plain text.
     pub index_unknown_as_text: bool,
@@ -79,6 +85,7 @@ impl Default for Config {
             roots: Vec::new(),
             exclude: default_excludes(),
             excluded_folders: Vec::new(),
+            names_only: Vec::new(),
             index_hidden: false,
             index_contents: true,
             index_unknown_as_text: true,
@@ -271,6 +278,19 @@ impl Config {
         // A folder that was chosen for indexing is indexed.
         folders.retain(|folder| !self.roots.contains(folder));
         self.excluded_folders = folders;
+        // By name only is said of an indexed folder, and goes with it.
+        let mut names_only: Vec<String> = std::mem::take(&mut self.names_only)
+            .iter()
+            .map(|folder| {
+                let mut folder = folder.trim().to_string();
+                drop_trailing_separators(&mut folder);
+                folder
+            })
+            .filter(|folder| self.roots.contains(folder))
+            .collect();
+        names_only.sort();
+        names_only.dedup();
+        self.names_only = names_only;
         for language in &mut self.ocr_languages {
             *language = language.trim().to_string();
         }
@@ -294,6 +314,26 @@ impl Config {
                  folders instead"
             )
         })
+    }
+
+    /// Are the contents of the files in `path` read: an indexed folder, or
+    /// something in one? Not where no contents are read at all, and not in
+    /// a folder that was added to be found by name only.
+    pub fn reads_contents_in(&self, path: &str) -> bool {
+        self.index_contents
+            && !self
+                .names_only
+                .iter()
+                .any(|root| path_is_within(path, root))
+    }
+
+    /// Have the contents of the files in the indexed folder `root` read, or
+    /// its files found by name only.
+    pub fn set_reads_contents(&mut self, root: &str, read: bool) {
+        self.names_only.retain(|folder| folder != root);
+        if !read {
+            self.names_only.push(root.to_string());
+        }
     }
 
     /// The folder on the list of those left out that `path` is, or lies in.
@@ -937,6 +977,57 @@ mod tests {
         assert!(ex.is_path_excluded(&sep("/home/me/src/node_modules/x/y.js"), &home));
         assert!(!ex.is_path_excluded(&sep("/home/me/src/x/y.js"), &home));
         assert!(ex.is_path_excluded(&sep("/elsewhere/file"), &home));
+    }
+
+    #[test]
+    fn folders_that_are_found_by_name_only() {
+        // A configuration from before there were any reads every folder.
+        let config: Config =
+            serde_json::from_str(r#"{"roots":["/data/docs"],"index_contents":true}"#).unwrap();
+        assert!(config.names_only.is_empty());
+        assert!(config.reads_contents_in("/data/docs"));
+
+        let mut config = Config {
+            roots: vec![sep("/data/docs"), sep("/data/films"), sep("/data/music")],
+            names_only: vec![
+                format!(" {} ", sep("/data/films/")),
+                sep("/data/films"),
+                // Not an indexed folder, and one that lies in one: by name
+                // only is said of indexed folders.
+                sep("/data/gone"),
+                sep("/data/docs/old"),
+            ],
+            ..Default::default()
+        };
+        config.normalize();
+        assert_eq!(config.names_only, [sep("/data/films")]);
+        assert!(config.reads_contents_in(&sep("/data/docs")));
+        assert!(config.reads_contents_in(&sep("/data/docs/old/letter.txt")));
+        assert!(!config.reads_contents_in(&sep("/data/films")));
+        assert!(!config.reads_contents_in(&sep("/data/films/2024/notes.txt")));
+        assert!(config.reads_contents_in(&sep("/data/filmsy")));
+
+        config.set_reads_contents(&sep("/data/music"), false);
+        config.set_reads_contents(&sep("/data/music"), false);
+        config.set_reads_contents(&sep("/data/films"), true);
+        config.normalize();
+        assert_eq!(config.names_only, [sep("/data/music")]);
+
+        // It goes with the folder: one that is added again is asked about
+        // again.
+        config.roots.retain(|root| *root != sep("/data/music"));
+        config.normalize();
+        assert!(config.names_only.is_empty());
+
+        // Where no contents are read at all there is no exception.
+        config.index_contents = false;
+        assert!(!config.reads_contents_in(&sep("/data/docs")));
+
+        // And it is written down and read back.
+        config.set_reads_contents(&sep("/data/docs"), false);
+        let text = serde_json::to_string(&config).unwrap();
+        let back: Config = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.names_only, [sep("/data/docs")]);
     }
 
     #[test]
