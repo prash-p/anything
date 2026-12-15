@@ -198,7 +198,13 @@ One coordinator thread owns all index changes and is driven by channels.
    FSEvents via the `notify` crate) are debounced and turned into small
    re-listings of the affected directories. On Linux, watches are placed
    per directory as the scanner visits them; when the kernel's limit is
-   reached, the remainder is covered by periodic re-scans.
+   reached, the remainder is covered by periodic re-scans. A notification
+   from a folder that is not indexed is dropped when it arrives, and a
+   re-listing that finds the folder as the table has it changes nothing:
+   the table is saved when it changed. Both matter where the index is
+   inside an indexed folder (the program on a removable drive): the one
+   watch of Windows and macOS reports the program's own writes there, and
+   every save of the table would be the reason for the next.
 
 What is left out is decided while listing (`walk.rs`, `config.rs`): the
 folders of the system, what the settings exclude, and what the system marks

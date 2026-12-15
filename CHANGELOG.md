@@ -1,5 +1,23 @@
 # What changed
 
+## 0.8.2
+
+- **The index was written to disk again and again, for as long as the
+  program ran**, where the index is inside a folder that is indexed: the
+  program on a removable drive with its `anything-data` folder next to it
+  and the drive indexed, on Windows and macOS. `files.tmp` in the data
+  folder was seen to come and go a few times a second. Saving the index
+  is a change on the drive; Anything was told of it like of any other,
+  rightly left it out of the index, and saved the index all the same —
+  which was a change on the drive. Now what happens in a folder that is
+  not indexed is not looked at, and the index is saved when something in
+  it changed.
+  - The same held, once each time, for any file in an indexed folder that
+    was touched and stayed as it was: the whole index was written for it.
+    It is not any more.
+  - While the contents of files are being read, the index is still saved
+    every half minute, and once more when the reading is done.
+
 ## 0.8.1
 
 Two things about [cloud folders](README.md#cloud-folders) on Windows.
