@@ -2875,8 +2875,10 @@ impl Coordinator {
             // root, it reports what the program itself writes when its
             // index is kept inside that root, as on a removable drive. Were
             // that a reason to save the index, saving it would be the
-            // reason to save it again, without end.
-            if self.is_skipped(parent, root) {
+            // reason to save it again, without end. (A folder that waits
+            // to be looked at was asked about when it joined the others:
+            // changes come many to a folder.)
+            if !self.dirty.contains(parent) && self.is_skipped(parent, root) {
                 continue;
             }
             if table_in_use {
