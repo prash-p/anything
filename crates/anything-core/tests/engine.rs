@@ -929,6 +929,146 @@ fn a_change_the_caller_knows_of_is_applied_without_a_watcher() {
     assert_eq!(all(&engine, "capacitor"), ["design.md", "main.rs"]);
 }
 
+/// When the file table was last written to disk.
+fn table_written(env: &Env) -> Option<std::time::SystemTime> {
+    let file = DataPaths::in_dir(&env.home).table_file();
+    std::fs::metadata(file).and_then(|m| m.modified()).ok()
+}
+
+/// Is the file table left as it was written at `written`, for long enough
+/// that the engine would have saved it had it meant to? It acts on what it
+/// hears of the file system within half a second, and saves as soon as it
+/// has nothing else to do.
+fn table_is_left_alone(env: &Env, written: std::time::SystemTime) -> bool {
+    let until = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < until {
+        // (For a moment of a save there may be no telling.)
+        if table_written(env).is_some_and(|now| now != written) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    true
+}
+
+/// The whole table is written at every save. That is for what changed in
+/// it, and not for every word about the file system: of a file that is as
+/// it was, or of what is not indexed at all.
+#[test]
+fn the_table_is_saved_for_a_change_and_not_for_word_of_one() {
+    let env = env();
+    let engine = open(&env, false);
+    engine.add_root(&root_of(&env)).unwrap();
+    assert!(engine.wait_idle(WAIT));
+    let written = table_written(&env).unwrap();
+    let changes = engine.change_count();
+
+    // A file as the index has it, a file in a hidden folder, one in a
+    // folder that is left out, and the folder of the index itself.
+    engine.paths_changed(vec![
+        env.docs.join("notes/todo.txt"),
+        env.docs.join(".secret/hidden.txt"),
+        env.docs.join("node_modules/dep/index.js"),
+        env.home.join("data").join("files.tmp"),
+    ]);
+    assert!(table_is_left_alone(&env, written));
+    assert_eq!(engine.change_count(), changes);
+    assert!(!engine.status().busy);
+
+    // Something that did change is saved as before, once.
+    let new = env.docs.join("notes/fresh.txt");
+    std::fs::write(&new, "a fresh start").unwrap();
+    engine.paths_changed(vec![new.clone()]);
+    wait_for("the new file to be read", || {
+        all(&engine, "fresh") == ["fresh.txt"]
+    });
+    assert!(engine.wait_idle(WAIT));
+    wait_for("the table to be saved", || {
+        table_written(&env).is_some_and(|now| now != written)
+    });
+    assert_ne!(engine.change_count(), changes);
+    let mut saved =
+        anything_core::table::FileTable::load(&DataPaths::in_dir(&env.home).table_file()).unwrap();
+    assert!(saved.find_path(new.to_str().unwrap()).is_some());
+    let written = table_written(&env).unwrap();
+    assert!(table_is_left_alone(&env, written));
+
+    // And so is something that went away.
+    std::fs::remove_file(&new).unwrap();
+    engine.paths_changed(vec![new]);
+    wait_for("the file to be gone from the index", || {
+        all(&engine, "fresh").is_empty()
+    });
+    assert!(engine.wait_idle(WAIT));
+    wait_for("the table to be saved again", || {
+        table_written(&env).is_some_and(|now| now != written)
+    });
+}
+
+/// What one watch over a whole folder tells the engine, where the engine
+/// itself has a watch on every folder it indexes and so never hears of the
+/// others: on Windows and macOS it has the one watch, which reports
+/// everything below the folder, the program's own writes among it.
+fn whole_folder_watch(engine: &Arc<Engine>, folder: &Path) -> Option<notify::RecommendedWatcher> {
+    use notify::Watcher;
+    if !anything_core::watch::PER_DIRECTORY {
+        return None;
+    }
+    let engine = engine.clone();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if let Ok(event) = event {
+            if !matches!(event.kind, notify::EventKind::Access(_)) {
+                engine.paths_changed(event.paths);
+            }
+        }
+    })
+    .unwrap();
+    watcher
+        .watch(folder, notify::RecursiveMode::Recursive)
+        .unwrap();
+    Some(watcher)
+}
+
+/// The program on a removable drive, its index next to it, and the drive
+/// indexed: the index is inside what is watched. Saving it is a change
+/// there, and was taken for a reason to save it: the table was written
+/// again and again for as long as the program ran.
+#[test]
+fn an_index_inside_an_indexed_folder_is_not_saved_over_and_over() {
+    let env = env();
+    let drive = env.home.parent().unwrap().to_path_buf();
+    let engine = Arc::new(open(&env, true));
+    engine.add_root(drive.to_str().unwrap()).unwrap();
+    assert!(engine.wait_idle(WAIT));
+    assert_ne!(engine.status().watch, WatchStatus::Off);
+    // The index is not in the index.
+    assert_eq!(all(&engine, "capacitor"), ["design.md", "main.rs"]);
+    assert!(names(&engine, "files.bin", SearchMode::Names).is_empty());
+    let _watch = whole_folder_watch(&engine, &drive);
+
+    // What the program writes for itself, as it does into its log and its
+    // settings, and as it did when it saved the table just now.
+    let written = table_written(&env).unwrap();
+    std::fs::write(env.home.join("data").join("a-note-to-itself"), "noted").unwrap();
+    std::fs::write(env.home.join("a-setting.tmp"), "set").unwrap();
+    assert!(table_is_left_alone(&env, written));
+    assert!(!engine.status().busy);
+
+    // A file on the drive is followed as ever, and saved: once, the save
+    // being no reason for another.
+    std::fs::write(drive.join("docs/notes/live.txt"), "streaming penguins").unwrap();
+    wait_for("the new file to be read", || {
+        all(&engine, "penguins") == ["live.txt"]
+    });
+    assert!(engine.wait_idle(WAIT));
+    wait_for("the table to be saved", || {
+        table_written(&env).is_some_and(|now| now != written)
+    });
+    let written = table_written(&env).unwrap();
+    assert!(table_is_left_alone(&env, written));
+    assert!(!engine.status().busy);
+}
+
 /// Windows refuses to replace a file that another program has open, and
 /// virus scanners open the files of the index. Short of that passing, the
 /// index writer is lost; the engine has to say so, start again, and read

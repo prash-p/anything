@@ -2867,7 +2867,18 @@ impl Coordinator {
             let Some(parent) = path.parent().and_then(Path::to_str) else {
                 continue;
             };
-            if !self.config.roots.iter().any(|r| path_is_within(parent, r)) {
+            let Some(root) = self.config.roots.iter().find(|r| path_is_within(parent, r)) else {
+                continue;
+            };
+            // What happens in a folder that is not indexed is no news. And
+            // it must not be taken for any: where one watch covers a whole
+            // root, it reports what the program itself writes when its
+            // index is kept inside that root, as on a removable drive. Were
+            // that a reason to save the index, saving it would be the
+            // reason to save it again, without end. (A folder that waits
+            // to be looked at was asked about when it joined the others:
+            // changes come many to a folder.)
+            if !self.dirty.contains(parent) && self.is_skipped(parent, root) {
                 continue;
             }
             if table_in_use {
@@ -2924,8 +2935,9 @@ impl Coordinator {
             }
         }
         let mut removed_docs = Vec::new();
-        let new_dirs = {
+        let (new_dirs, changed) = {
             let mut table = self.shared.table.write();
+            let before = table.generation();
             let mut batch: Vec<(u32, Vec<(String, Meta)>)> = Vec::new();
             for listing in listings {
                 match table.dir_index(&listing.dir) {
@@ -2941,7 +2953,8 @@ impl Coordinator {
                     }
                 }
             }
-            table.sync_dirs(&batch, &mut removed_docs)
+            let new_dirs = table.sync_dirs(&batch, &mut removed_docs);
+            (new_dirs, table.generation() != before)
         };
         self.delete_docs(removed_docs);
         if !new_dirs.is_empty() {
@@ -2950,6 +2963,13 @@ impl Coordinator {
         if !requeue.is_empty() {
             self.dirty.extend(requeue);
             self.dirty_since = Some(Instant::now());
+        }
+        // A folder that was looked at and found as the index has it leaves
+        // nothing to read, to show or to save: the whole table is written
+        // at every save, and that is not to be had for a file somebody
+        // only touched.
+        if !changed {
+            return;
         }
         self.work_arrived();
         self.table_dirty = true;
