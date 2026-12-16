@@ -14,6 +14,7 @@ mod openwith;
 mod platform;
 mod preview;
 mod recall;
+mod renderer;
 mod results;
 mod selection;
 mod settings;
@@ -408,9 +409,19 @@ fn run(
     first: Option<app::Start>,
 ) -> Result<(), String> {
     let forced = std::env::var(RENDERER_VAR).ok();
+    let memory = renderer::Memory::at(window_state.with_file_name(renderer::FILE));
     let mut renderer = match forced.as_deref() {
         Some("glow") | Some("opengl") => eframe::Renderer::Glow,
-        _ => eframe::Renderer::Wgpu,
+        Some(_) => eframe::Renderer::Wgpu,
+        None if memory.wgpu_ended_the_program() => {
+            log::warn!(
+                "the window is drawn with OpenGL: Anything ended while it made its window \
+                 with wgpu (delete {} to try wgpu again)",
+                memory.note().display()
+            );
+            eframe::Renderer::Glow
+        }
+        None => eframe::Renderer::Wgpu,
     };
     // Why the default renderer was given up, until OpenGL has shown a
     // window in its place.
@@ -474,12 +485,30 @@ fn run(
                 }
             }));
         }
+        // A graphics driver that ends the program as the window is made
+        // would end every start the same way; see `renderer`. A window made
+        // hidden is left out: the program may end long after, for any
+        // reason, before it draws.
+        let trial =
+            (matches!(renderer, eframe::Renderer::Wgpu) && !start.hidden).then(|| memory.trial());
         let (app_engine, app_desktop, app_start) = (engine.clone(), desktop.clone(), start.clone());
-        let app_updater = updater.clone();
+        let (app_updater, app_trial) = (updater.clone(), trial.clone());
         let result = eframe::run_native(
             "Anything",
             options,
             Box::new(move |cc| {
+                if let Some(trial) = app_trial {
+                    cc.egui_ctx.on_begin_pass(
+                        "renderer trial",
+                        Arc::new(move |ui| {
+                            // A frame is drawn between the end of one pass
+                            // and the beginning of the next.
+                            if ui.ctx().cumulative_frame_nr() > 0 {
+                                trial.drawn();
+                            }
+                        }),
+                    );
+                }
                 Ok(Box::new(app::AnythingApp::new(
                     cc,
                     app_engine,
@@ -490,6 +519,9 @@ fn run(
             }),
         );
         desktop.detach();
+        if let Some(trial) = &trial {
+            trial.over();
+        }
         match result {
             Ok(()) if desktop.quitting() => return Ok(()),
             // Without a window there are no menus, no icon in the menu bar

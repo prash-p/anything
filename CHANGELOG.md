@@ -1,5 +1,24 @@
 # What changed
 
+## 0.9.2
+
+- **Anything could close by itself at every start, before its window was
+  seen**, where the graphics driver crashes as the window is being made
+  with the GPU: reported from Windows 11 with Intel HD Graphics 620, an
+  access violation in its Vulkan driver, `igvk64.dll`. Anything draws with
+  OpenGL instead when the GPU says that it cannot draw, but a driver that
+  crashes says nothing: it takes the program with it, every time. Now a
+  note is left as the window is made with the GPU, and taken away once
+  the window is drawn. A start that finds the note was preceded by one
+  that ended in between, and draws the window with OpenGL, then and from
+  then on. The start that crashes still crashes; the ones after it work.
+  - The note is `renderer.json` next to the settings. Deleting it has the
+    GPU tried again.
+  - Setting the environment variable `ANYTHING_RENDERER` to `glow` still
+    has OpenGL used from the first start (on Windows: `setx
+    ANYTHING_RENDERER glow` in a terminal). The README says so where it
+    tells how to install on Windows.
+
 ## 0.9.1
 
 - **On Windows, a file deep in a cloud folder was read and then could not
