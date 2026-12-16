@@ -726,6 +726,19 @@ The window is an immediate-mode egui application.
 
 - `app.rs` — the frame: search bar, status bar, keyboard handling, and the
   polling that turns engine state into what is shown.
+- `renderer.rs` — what the window is drawn with. wgpu first; OpenGL when
+  `eframe::run_native` returns an error for wgpu (no usable GPU API).
+  A graphics driver can also end the program from inside wgpu as the
+  window is made, which no error reports and no handler survives, so
+  `main` notes each window it makes with wgpu in `renderer.json` next to
+  the settings, and the note is deleted once the first frame has been
+  drawn (a pass that begins after a completed frame, seen by a callback
+  on the egui context) or once `run_native` returns. A note found at a
+  start was left by a program that ended in between: from then on
+  OpenGL, until the note is deleted or wgpu, asked for by name, draws a
+  frame. Windows made hidden (`--background` on macOS) are not noted:
+  a program that ends long after its start would be taken for one that
+  wgpu brought down.
 - `results.rs` — the result table. Rows are virtual: only visible rows are
   laid out, and their snippets are fetched by a small pool that always
   serves the most recently requested rows first.

@@ -112,6 +112,17 @@ If the release you downloaded is not code-signed — its page says so —
 Windows may show a "Windows protected your PC" notice the first time. Choose
 **More info**, then **Run anyway**.
 
+If Anything closes by itself as it starts, before its window is seen, the
+driver of the graphics card has most likely brought it down. Start it once
+more: it notices, and draws its window with OpenGL from then on (see
+[Where things are kept](#where-things-are-kept)). Should it still close,
+tell it to use OpenGL from the start: run this in a terminal (Command
+Prompt or PowerShell), then start Anything again.
+
+```bat
+setx ANYTHING_RENDERER glow
+```
+
 ### Linux
 
 Debian, Ubuntu and relatives:
@@ -1236,8 +1247,11 @@ separately. What is said on the command line comes first, then the
 environment, then the folder next to the program.
 
 The window is drawn with the GPU (Vulkan, DirectX or Metal through wgpu) and
-falls back to OpenGL by itself. To force one, set `ANYTHING_RENDERER` to
-`wgpu` or `glow`.
+falls back to OpenGL by itself: when wgpu says that it cannot draw, and for
+good once a graphics driver has brought Anything down while it was making
+its window. `renderer.json` next to the settings is the note of that;
+delete it to have the GPU tried again. To force one, set
+`ANYTHING_RENDERER` to `wgpu` or `glow`.
 
 ## Good to know
 
