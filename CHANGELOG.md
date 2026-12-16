@@ -1,5 +1,22 @@
 # What changed
 
+## 0.9.1
+
+- **On Windows, a file deep in a cloud folder was read and then could not
+  be given back**, and after it nothing more was fetched from the folder:
+  "A file from C:\Users\… could not be given back to the cloud after it
+  was read (The system cannot find the path specified. (os error 3))".
+  That is a file whose path is longer than 260 characters, which a
+  folder of OneDrive for work or school (`OneDrive - <organisation>`, and
+  the SharePoint libraries next to it) has plenty of. Reading went
+  through Rust's own file functions, which put `\\?\` in front of a long
+  path; giving back asked Windows directly, without it, and Windows does
+  not find a long path that way unless the computer is set to allow long
+  paths, which few are. Now a long path is given with `\\?\` there too.
+  - The file it happened to stays on the computer: **Free up space** on
+    it in the Explorer sends it back. Press `F5` (or save the settings)
+    for fetching from the folder to start again.
+
 ## 0.9.0
 
 - **A folder can be added to be found by name only.** Where a folder is

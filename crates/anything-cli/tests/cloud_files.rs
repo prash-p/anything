@@ -76,8 +76,27 @@ fn watchdog() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
     done
 }
 
+/// A path for the functions of Windows. A long one with `\\?\` in front:
+/// this test has no manifest that asks for long paths.
 fn wide(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain(Some(0)).collect()
+    wide_as(path, is_long(path))
+}
+
+/// Would Windows want `\\?\` in front of this path? (The bound of
+/// `std::fs`, less a little.)
+fn is_long(path: &Path) -> bool {
+    path.as_os_str().len() >= 240
+}
+
+/// With the prefix, Windows takes a path as it is: it has to be absolute
+/// and written with `\`, as the paths of this test are (`C:\...`).
+fn wide_as(path: &Path, prefixed: bool) -> Vec<u16> {
+    let prefix = if prefixed { r"\\?\" } else { "" };
+    prefix
+        .encode_utf16()
+        .chain(path.as_os_str().encode_wide())
+        .chain(Some(0))
+        .collect()
 }
 
 fn wide_str(text: &str) -> Vec<u16> {
@@ -291,7 +310,8 @@ impl Provider {
     /// nothing of the contents is on the disk.
     fn placeholder(&self, relative: &str, contents: Option<&[u8]>) -> PathBuf {
         let path = self.root.join(relative);
-        let parent = wide(path.parent().unwrap());
+        // By the length of what is made, not only of where it is made.
+        let parent = wide_as(path.parent().unwrap(), is_long(&path));
         let name = wide_str(path.file_name().unwrap().to_str().unwrap());
         let identity = relative.as_bytes();
         // A day ago: nothing that may still be written to.
@@ -686,6 +706,73 @@ fn a_cloud_folder_is_gone_into_from_the_folder_it_is_in() {
             placeholder.display()
         );
     }
+    assert!(!said.contains("warning"), "{said}");
+}
+
+/// A file deeper than `MAX_PATH`, as so many are in a folder of OneDrive
+/// for work or school (`OneDrive - <organisation>`, and the libraries of
+/// SharePoint next to it). Until 0.9.1 it was read and then could not be
+/// given back: Windows was asked about it without `\\?\` in front, said
+/// "The system cannot find the path specified. (os error 3)", and nothing
+/// more was fetched from the folder.
+#[test]
+fn a_file_with_a_long_path_is_read_and_given_back() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(provider) = Provider::start(true) else {
+        return;
+    };
+    // Written with `\`: a path with `\\?\` in front is not tidied.
+    let mut relative = String::new();
+    while provider.root.join(&relative).as_os_str().len() < 300 {
+        if !relative.is_empty() {
+            relative.push('\\');
+        }
+        relative.push_str("Shared Documents - A Team With A Long Name");
+        provider.placeholder(&relative, None);
+    }
+    let deep_relative = format!("{relative}\\minutes.txt");
+    let deep = provider.placeholder(&deep_relative, Some(b"the wombat objected to the budget\n"));
+    let short = provider.placeholder("report.txt", Some(b"the numbat abstained from it\n"));
+    assert!(deep.as_os_str().len() > 300, "{}", deep.display());
+    assert!(is_placeholder(&deep));
+    let root = provider.root.to_str().unwrap().to_string();
+    provider.ok(&["index", &root]);
+    assert_eq!(provider.names("minutes"), ["minutes.txt"]);
+    assert_eq!(provider.requests(), [], "listing fetched something");
+
+    let (summary, log) = provider.ok(&["cloud", "on"]);
+    let said = format!("{summary}\n{log}\nrequests: {:?}", provider.requests());
+    assert_eq!(provider.names("wombat"), ["minutes.txt"], "{said}");
+    assert_eq!(provider.names("numbat"), ["report.txt"], "{said}");
+    assert!(
+        summary.contains("2 files that are kept online were fetched"),
+        "{said}"
+    );
+    assert_eq!(
+        provider.fetched(),
+        [deep_relative.as_str(), "report.txt"],
+        "{said}"
+    );
+    for placeholder in [&deep, &short] {
+        assert!(
+            is_placeholder(placeholder),
+            "{}\n{said}",
+            placeholder.display()
+        );
+        assert_eq!(
+            size_on_disk(placeholder),
+            0,
+            "{}\n{said}",
+            placeholder.display()
+        );
+    }
+    // Directly, as a file with a short path is.
+    assert!(
+        log.contains("turned back into a placeholder")
+            && !log.contains("marking it as not needed here"),
+        "not given back directly:\n{said}"
+    );
+    // Not "could not be given back to the cloud", which is a warning.
     assert!(!said.contains("warning"), "{said}");
 }
 

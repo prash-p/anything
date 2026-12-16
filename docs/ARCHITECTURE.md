@@ -609,6 +609,12 @@ searching, nothing sent anywhere.
   caller lives — the provider test found that out. `cldapi.dll` is loaded
   when first needed, so the program starts on a Windows without it. A file
   that is pinned, in use or not in sync stays, and that is no failure.
+  These calls get a long path (248 UTF-16 units and more, the bound of
+  `std::fs`) made absolute and with `\\?\` in front (`cloud::verbatim`),
+  as `std::fs` gives it for the read: Windows finds a path longer than
+  `MAX_PATH` without the prefix only where long paths are switched on for
+  the whole computer, and until 0.9.1 a file that had been read could not
+  be given back ("cannot find the path specified").
   macOS:
   `NSFileManager.evictUbiquitousItem(at:)`, which is *Remove Download*;
   the thread first allows itself to materialise dataless files
