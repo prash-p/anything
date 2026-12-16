@@ -8,9 +8,12 @@
 //!   and filters its hits through the query's metadata constraints.
 //!
 //! Name matches rank above content-only matches; within each class results
-//! are ordered by match quality, then by modification time. Where the
-//! request asks for it, a file that was opened before counts as a better
-//! match within its class (see [`crate::usage`]).
+//! are ordered by match quality, then by modification time. A name match
+//! that is found in the text as well gains a little, enough to come before
+//! names that match about as well, never one that matches better (see
+//! [`content_bonus`]). Where the request asks for it, a file that was
+//! opened before counts as a better match within its class (see
+//! [`crate::usage`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -143,6 +146,31 @@ impl From<ContentError> for SearchError {
 
 /// Score offset that keeps every name match above every content-only match.
 const NAME_BASE_SCORE: f32 = 1000.0;
+
+/// The most that being found in the text as well adds to a match by name.
+///
+/// It decides between names that match about equally well, and does not
+/// overrule how well they match: it stays near one step of the scale of
+/// [`crate::matcher`] (100 for a name that is the search, 95 for one without
+/// its extension, 80 for one that begins with it, 60 for one with a word
+/// that does). The text's own score grows with the number of documents in
+/// the index, the rarer a word is among them. It used to be added up to 100,
+/// and in a large index a file whose name merely held one of the words, in
+/// a folder named by the others, came before the folder whose name was
+/// exactly what was typed: the folder has no text to add.
+const CONTENT_BONUS_MAX: f32 = 10.0;
+/// The text score that earns half of [`CONTENT_BONUS_MAX`].
+const CONTENT_BONUS_HALF: f32 = 20.0;
+
+/// What a text score of `score` adds to a match by name: more for a better
+/// score, never [`CONTENT_BONUS_MAX`] or more.
+fn content_bonus(score: f32) -> f32 {
+    if score > 0.0 {
+        CONTENT_BONUS_MAX * score / (score + CONTENT_BONUS_HALF)
+    } else {
+        0.0
+    }
+}
 
 struct Merged {
     index: u32,
@@ -382,7 +410,7 @@ fn run_query(
                     if n.index == c.index {
                         merged.push(Merged {
                             index: n.index,
-                            score: NAME_BASE_SCORE + n.score + c.score.min(100.0),
+                            score: NAME_BASE_SCORE + n.score + content_bonus(c.score),
                             flags: HIT_NAME | HIT_CONTENT,
                         });
                         names.next();
@@ -943,6 +971,60 @@ mod tests {
         assert!(results.hits[1].name_match() && results.hits[1].content_match());
         assert!(!results.hits[3].name_match() && results.hits[3].content_match());
         assert_eq!(results.name_terms, ["report"]);
+    }
+
+    #[test]
+    fn a_name_that_is_the_search_comes_before_names_helped_by_their_text() {
+        // Each file in the folder is found by its name: `bits` and `bobs` are
+        // in the folder's name, `and` is in the file's. The text has the
+        // words too, and where the index holds many documents, among which
+        // `bits` and `bobs` are rare, the text scores high: a letter to Bits
+        // and Bobs most of all. The folder has no text.
+        let filler: Vec<(String, String)> = (0..3000)
+            .map(|i| (format!("Other/doc{i}.txt"), format!("words {i} and more")))
+            .collect();
+        let mut files: Vec<(&str, u64, i64, Option<&str>)> = vec![
+            (
+                "Bits and Bobs/Taxes/2025/Sandy 2024 Assessment.pdf",
+                1,
+                10,
+                Some("box 52 on all slips and box 34 on all slips and more"),
+            ),
+            (
+                "Bits and Bobs/Notes/Island notes.pdf",
+                1,
+                10,
+                Some("bobsleigh and island and sea"),
+            ),
+            (
+                "Bits and Bobs/Letters/Thank you and welcome.pdf",
+                1,
+                10,
+                Some("Dear Bits and Bobs, welcome! Bits, Bobs: thank you, from Bits's and Bobs's friends"),
+            ),
+            (
+                "Bits and Bobs/Papers/Terms and Conditions.pdf",
+                1,
+                10,
+                Some("the terms and the conditions and more"),
+            ),
+            ("Bits and Bobs/Notes/handout one.pdf", 1, 20, Some("nothing")),
+            (
+                "Bits and Bobs/Notes/handout two.pdf",
+                1,
+                20,
+                Some("bobbin and more"),
+            ),
+        ];
+        for (path, text) in &filler {
+            files.push((path, 1, 50, Some(text)));
+        }
+        let f = fixture_of(&files);
+        let names = f.find("bits and bobs");
+        assert_eq!(names[0], "Bits and Bobs");
+        // Names that match about as well are put in order by their text.
+        let pos = |n: &str| names.iter().position(|h| h == n).unwrap();
+        assert!(pos("handout two.pdf") < pos("handout one.pdf"));
     }
 
     #[test]

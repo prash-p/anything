@@ -67,6 +67,23 @@ against tantivy, applies the query's filters to both, and merges the
 results: name matches rank above content-only matches; within each group
 results are ordered by match quality and then by modification time.
 
+How well a name matches is a scale of a few steps (`match_quality`): 100
+for a name that is the word, 95 for one without its extension, 80 for one
+that begins with it, 60 for one with a word that begins with it, 40 for
+one that has it anywhere. A search of several words is judged by its best
+word in the name, and where all of them are in the name one after the
+other, as typed (`Bits and Bobs`, `bits_and_bobs`, `BitsAndBobs` for `bits and
+bobs`), by all of them together as one word, with a step more for being
+together. A name match whose text matches as well gains at most 10 points
+for it (`content_bonus`): enough to decide between names that match about
+equally well, not to put one that matches worse above one that matches
+better. Text scores grow with the size of the index, as words become rare
+among more documents, and none of that is seen in tests with a dozen
+files. When the text used to count up to 100, every file whose name held
+one of the words, in a folder whose name held the others, was listed
+above the folder named exactly what was searched, which has no text of
+its own.
+
 Alternatives (`a | b`) may be of different kinds: a word, which the content
 index can look for, next to a filter or a file-name pattern, which only the
 entry itself answers (`invoice | *.xlsx`). The name side evaluates such a
