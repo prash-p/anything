@@ -1,5 +1,27 @@
 # What changed
 
+## 0.9.3
+
+- **A folder named exactly what was searched for could be listed far down,
+  below hundreds of files that matched worse.** Searching `bits and bobs`
+  listed the folder `Bits and Bobs` only after the files in it whose names
+  hold `and` somewhere (s**and**y, h**and**out, l**and**ing): with several
+  words, some may be found in the folder a file is in, so those files are
+  found by name as well. Their text has the words too, and what the text
+  matched was added to how well the name matched, up to as much again. In
+  a large index, where words are rare among many documents, the text
+  scores high; a folder has no text. `folder:bits and bobs`, which lists
+  only folders, put it first.
+  - What the text matched now adds a little, enough to decide between
+    names that match about equally well, never enough to put a name that
+    matches worse above one that matches better.
+  - The words of a search that are found in a name one after the other,
+    as they were typed, are judged together: `Bits and Bobs`,
+    `bits_and_bobs` and `BitsAndBobs` are names that are the search, and
+    `annual_report_v2.docx` comes before `annual budget and report.xlsx`
+    for `annual report`. Until now a name was as good as its best word, so
+    `Bits and Bobs` counted as a name that begins with `bits`.
+
 ## 0.9.2
 
 - **Anything could close by itself at every start, before its window was

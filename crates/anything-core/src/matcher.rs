@@ -33,6 +33,17 @@
 //!   `video/`) is the end of a folder's path, wherever the folder is. `~`
 //!   is the home folder, and `*` and `?` stand for characters of one
 //!   folder name.
+//!
+//! ### Ranking
+//!
+//! A name scores by how its best word matches it ([`match_quality`]): the
+//! whole name, the name without its extension, its beginning, the
+//! beginning of one of its words, or anywhere. Each further word found in
+//! the name adds a little, and so does having changed recently. Where every
+//! word of the search is found in the name one after the other, as typed,
+//! they are judged together as one word, and gain for being together:
+//! `bits and bobs` finds the folder `Bits and Bobs` as a name that is the
+//! search, not as one that begins with `bits`.
 
 use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -120,6 +131,11 @@ pub struct EntryExpr {
     /// counted: for ranking, and because a term may be found in a parent
     /// folder only if some term is found in the name.
     has_name_terms: bool,
+    /// The groups whose words, in the order they were typed, are the words
+    /// of the search: one word each, to be found in the name. Empty unless
+    /// there are two or more, and unless every word of the search is such
+    /// a word (see [`EntryExpr::phrase_quality`]).
+    phrase: Vec<usize>,
     now_ns: i64,
     pub warnings: Vec<String>,
 }
@@ -196,6 +212,30 @@ fn starts_word(hay: &[u8], pos: usize) -> bool {
     }
 }
 
+/// The position after the characters from `pos` of `hay` on that are not
+/// part of a word (spaces, `_`, `-`, `.` and the like); see
+/// [`starts_word`].
+fn skip_separators(hay: &[u8], mut pos: usize) -> usize {
+    while let Some(&b) = hay.get(pos) {
+        if b.is_ascii() {
+            if b.is_ascii_alphanumeric() {
+                break;
+            }
+            pos += 1;
+            continue;
+        }
+        match hay[pos..hay.len().min(pos + 4)]
+            .utf8_chunks()
+            .next()
+            .and_then(|c| c.valid().chars().next())
+        {
+            Some(c) if !is_word_char(c) => pos += c.len_utf8(),
+            _ => break,
+        }
+    }
+    pos
+}
+
 /// Whether no word character begins at `end` in `hay`; see [`starts_word`].
 #[inline]
 fn ends_word(hay: &[u8], end: usize) -> bool {
@@ -255,6 +295,16 @@ impl NameNeedle {
         } else {
             table.name(idx).as_bytes()
         }
+    }
+
+    /// Where the needle ends, if it is at `pos` of `hay` (honouring
+    /// whole-word).
+    #[inline]
+    fn at(&self, hay: &[u8], pos: usize) -> Option<usize> {
+        let end = pos + self.needle.len();
+        let found = hay.get(pos..end) == Some(self.needle.as_slice());
+        let whole = !self.whole_word || (starts_word(hay, pos) && ends_word(hay, end));
+        (found && whole).then_some(end)
     }
 
     /// Position of the needle in the entry's name, honouring whole-word.
@@ -366,9 +416,15 @@ impl EntryExpr {
             }
             groups.push(alts);
         }
+        let phrase = if side == Side::Names {
+            phrase_of(&groups)
+        } else {
+            Vec::new()
+        };
         EntryExpr {
             groups,
             has_name_terms,
+            phrase,
             now_ns,
             warnings,
         }
@@ -441,6 +497,13 @@ impl EntryExpr {
         if folder_only && name_hits == 0 {
             return None;
         }
+        // Every word of the search is in the name: it may be found there as
+        // it was typed, and then it is judged as one.
+        if !self.phrase.is_empty() && name_hits as usize == self.phrase.len() {
+            if let Some(q) = self.phrase_quality(table, idx) {
+                best_quality = best_quality.max(q);
+            }
+        }
         let mut score = best_quality;
         if name_hits > 1 {
             score += 3.0 * (name_hits - 1) as f32;
@@ -449,6 +512,44 @@ impl EntryExpr {
             score += recency_bonus(self.now_ns, table.mtime(idx));
         }
         Some(score)
+    }
+
+    /// How well the words of the search match the name of `idx` taken
+    /// together, if they are found there one after the other, in the order
+    /// they were typed, with nothing between them but what separates words
+    /// (`Bits and Bobs`, `bits_and_bobs`, `BitsAndBobs` for `bits and bobs`).
+    /// They are then judged as one word that reaches from the first to the
+    /// last, by [`match_quality`], and gain [`PHRASE_BONUS`] for being
+    /// together: a name that *is* the search scores as a name that is the
+    /// word searched for does. Each word on its own scores no better than a
+    /// name that merely begins with it, which a newer file whose name holds
+    /// the words here and there could beat.
+    fn phrase_quality(&self, table: &FileTable, idx: u32) -> Option<f32> {
+        let needle = |g: usize| match &self.groups[g][0].pred {
+            Pred::Name(n) => n,
+            _ => unreachable!("the phrase holds groups of one name term"),
+        };
+        let first = needle(self.phrase[0]);
+        let hay = first.haystack(table, idx);
+        let mut best: Option<f32> = None;
+        'starts: for start in first.finder.find_iter(hay) {
+            let Some(mut end) = first.at(hay, start) else {
+                continue;
+            };
+            for &g in &self.phrase[1..] {
+                let next = needle(g);
+                end = match next
+                    .at(hay, end)
+                    .or_else(|| next.at(hay, skip_separators(hay, end)))
+                {
+                    Some(end) => end,
+                    None => continue 'starts,
+                };
+            }
+            let q = match_quality(hay, start, end - start) + PHRASE_BONUS;
+            best = Some(best.map_or(q, |b| b.max(q)));
+        }
+        best
     }
 
     /// Returns (matched, position of the match within the name if the match
@@ -634,6 +735,38 @@ pub fn atom_is_content_evaluable(atom: &Atom, default_scope: Scope) -> bool {
         AtomKind::Regex { scope, .. } => matches!(resolve(*scope), Scope::Any | Scope::Content),
         _ => false,
     }
+}
+
+/// The groups that make up the phrase of [`EntryExpr::phrase`]: those of the
+/// words of the search, in order. Filters (`ext:pdf`, `size:>1mb`) and
+/// words left out (`-draft`) are not words of a name and are passed over;
+/// a word with alternatives, a wildcard, a regular expression or a part of
+/// a path has no one place in a name, so there is no phrase then.
+fn phrase_of(groups: &[Vec<EntryAtom>]) -> Vec<usize> {
+    let mut phrase = Vec::new();
+    for (g, group) in groups.iter().enumerate() {
+        let words = group
+            .iter()
+            .filter(|a| {
+                !a.negated
+                    && matches!(
+                        a.pred,
+                        Pred::Name(_) | Pred::Path(_) | Pred::Glob { .. } | Pred::Regex { .. }
+                    )
+            })
+            .count();
+        if words == 0 {
+            continue;
+        }
+        if group.len() > 1 || !matches!(group[0].pred, Pred::Name(_)) {
+            return Vec::new();
+        }
+        phrase.push(g);
+    }
+    if phrase.len() < 2 {
+        phrase.clear();
+    }
+    phrase
 }
 
 fn compile_atom<'t>(
@@ -940,6 +1073,12 @@ fn match_quality(key: &[u8], pos: usize, needle_len: usize) -> f32 {
     base - (key_len.min(80) as f32) * 0.15
 }
 
+/// What the words of a search add when they are found in a name together,
+/// as they were typed (see [`EntryExpr::phrase_quality`]): about one step of
+/// [`match_quality`], so that `annual_report_v2.docx` comes before
+/// `annual budget and report.xlsx` for `annual report`.
+const PHRASE_BONUS: f32 = 10.0;
+
 #[inline]
 fn recency_bonus(now_ns: i64, mtime_ns: i64) -> f32 {
     const DAY_NS: i64 = 86_400 * 1_000_000_000;
@@ -1105,6 +1244,46 @@ mod tests {
         // Exact stem match wins.
         assert_eq!(search(&t, "notes")[0], "notes.txt");
         assert_eq!(search(&t, "main.rs")[0], "main.rs");
+    }
+
+    #[test]
+    fn the_words_of_the_search_together_are_judged_as_one() {
+        let t = table(&[
+            ("Papers/Annual Report.pdf", 1_000, 900),
+            ("Papers/AnnualReport.txt", 1_000, 900),
+            ("Papers/annual_report_v2.docx", 1_000, 900),
+            ("Papers/Report Annual.pdf", 1_000, 900),
+            // Newer, with the words here and there.
+            ("Papers/annual budget and report 2024.xlsx", 1_000, 0),
+            ("Bits and Bobs/", 0, 0),
+            ("Bits and Bobs/Taxes/Sandy 2024 Assessment.pdf", 1_000, 0),
+            ("Bits and Bobs notes.txt", 1_000, 0),
+        ]);
+        let hits = search(&t, "annual report");
+        let pos = |n: &str| hits.iter().position(|h| h == n).unwrap();
+        // A name that is the search, however its words are run together,
+        // comes before one that merely begins with one of them.
+        assert_eq!(
+            sorted(hits[..2].to_vec()),
+            ["Annual Report.pdf", "AnnualReport.txt"]
+        );
+        // The words together, then the words apart, however new.
+        assert!(pos("annual_report_v2.docx") < pos("annual budget and report 2024.xlsx"));
+        // The order they were typed in counts.
+        assert!(pos("Annual Report.pdf") < pos("Report Annual.pdf"));
+        assert!(pos("Report Annual.pdf") > pos("annual_report_v2.docx"));
+        // A filter is not one of the words.
+        assert_eq!(search(&t, "annual report ext:pdf")[0], "Annual Report.pdf");
+
+        // Two of the words are in a folder's name and one in the file's.
+        assert_eq!(
+            search(&t, "bits and bobs"),
+            [
+                "Bits and Bobs",
+                "Bits and Bobs notes.txt",
+                "Sandy 2024 Assessment.pdf"
+            ]
+        );
     }
 
     #[test]
