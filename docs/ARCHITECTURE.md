@@ -103,17 +103,37 @@ lets any word be excluded (`-word`, `NOT word`) or be an alternative
 
 - `ext:mp3;!wav` and `type:!audio` are worked out as sets while parsing,
   and come to one atom (which may be a negated one).
-- `folder:/mnt/video;~/Music;!/mnt/video/tmp` is one atom, `In`, with the
+- `in:/mnt/video;~/Music;!/mnt/video/tmp` is one atom, `In`, with the
   folders to be in and the folders to be in none of. The matcher turns each
   list into one regular expression over folder paths and evaluates it once
   for every directory of the table, as it does for terms that may match a
   parent folder; per entry the test is a lookup by the entry's directory.
   The paths are compared name by name (`/mnt/video` is not `/mnt/video2`),
   from the top if they begin there and as the end of a path otherwise.
+- `in:video`, a folder said by its name and not by its path, is one atom
+  too: the name as a term of `Scope::Folder`, which is asked of the
+  folders an entry is in and never of the entry. The matcher compiles the
+  term as it compiles one for a name (so a part of a name, a wildcard,
+  whole words and exact case all mean what they mean there), asks it of
+  every directory of the table once, hands the answer down from each
+  folder to the folders in it, and comes to the same per-directory lookup
+  as `In`. Being a text term, it is corrected like one when the search
+  finds nothing (`in:vidoes`). The folders that were chosen to be indexed
+  have no entry and no name in the table; of their paths every folder
+  name is asked.
 - `folder:src` is one atom as well: the name, with `is_dir` saying that
   only a folder may match it. (It used to be two groups, "a folder" and
   "this name", which could neither be excluded as a whole nor be an
   alternative.)
+
+`folder:` says what an entry is and `in:` where it is, and neither does
+the other's work. Until 0.10 `folder:` with a path after it meant what
+`in:` means: one word for two questions, told apart by whether there was
+a separator in the value. A path after `folder:` is now what a path is in
+any name term, looked for in the entry's own path. Searches that were kept
+in the old form (`filters.json` and `searches.json` of format 1) are
+rewritten as they are read (`query::folder_paths_to_in`); the format
+number is what says which of the two a kept `folder:/mnt/video` means.
 
 Only a list of names with some left out (`folder:a;!b`), or a list of
 names that is excluded, comes to several groups. As such it cannot be an
@@ -124,8 +144,11 @@ name and folder between them. The parser says so instead.
 
 A query whose parts make sense while the whole cannot (`folder:video
 ext:avi`: folders that are files with an extension) gets a warning that
-says what was most likely meant (`Query::contradiction`); it is looked for
-again once a filter has been joined to what was typed.
+says what was most likely meant, `in:video` (`Query::contradiction`); it
+is looked for again once a filter has been joined to what was typed. So
+does a path after `folder:` next to something else to look for
+(`folder:/mnt/video holiday`), which is the old way of asking for what is
+in a folder.
 
 ### Filters (`filters.rs`)
 

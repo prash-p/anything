@@ -1495,9 +1495,9 @@ impl SettingsDialog {
             .show(ui, |ui| {
                 // Paths as they are written on this system.
                 let (in_folder, in_folders) = if cfg!(windows) {
-                    (r"folder:D:\Video ext:avi", r"folder:~\Music;~\Videos")
+                    (r"in:D:\Video ext:avi", r"in:~\Music;~\Videos")
                 } else {
-                    ("folder:/mnt/video ext:avi", "folder:~/Music;~/Videos")
+                    ("in:/mnt/video ext:avi", "in:~/Music;~/Videos")
                 };
                 for (search, meaning) in [
                     (
@@ -1520,6 +1520,10 @@ impl SettingsDialog {
                     (
                         in_folders,
                         "several folders (~ is your home folder; !~/tmp leaves one out)",
+                    ),
+                    (
+                        "in:video ext:avi",
+                        "what is in any folder with such a name, wherever it is",
                     ),
                     ("folder:", "folders only"),
                 ] {

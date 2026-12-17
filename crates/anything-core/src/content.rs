@@ -188,7 +188,7 @@ impl ContentPlan {
             let fields = match resolve(scope) {
                 Scope::Any => FieldSet::All,
                 Scope::Content => FieldSet::Body,
-                Scope::Name | Scope::Path => return None,
+                Scope::Name | Scope::Path | Scope::Folder => return None,
             };
             Some((pattern, fields))
         };

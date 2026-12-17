@@ -187,7 +187,7 @@ fn a_folder_is_searched_alone() {
     assert!(engine.wait_idle(WAIT));
     // The path of a folder as it is on this system, in quotes for the
     // spaces it may have.
-    let folder = |rest: &str| format!("folder:\"{}\"", env.docs.join(rest).display());
+    let folder = |rest: &str| format!("in:\"{}\"", env.docs.join(rest).display());
     let (alpha, projects) = (folder("projects/alpha"), folder("projects"));
 
     // "capacitor" is in the text of two files, both in projects/alpha.
@@ -212,7 +212,7 @@ fn a_folder_is_searched_alone() {
     assert_eq!(
         all(
             &engine,
-            &format!("{projects};!{} file:", &alpha["folder:".len()..])
+            &format!("{projects};!{} file:", &alpha["in:".len()..])
         ),
         ["report.html"]
     );
@@ -220,7 +220,7 @@ fn a_folder_is_searched_alone() {
     assert_eq!(
         all(
             &engine,
-            &format!("{alpha};{} file:", &folder("notes")["folder:".len()..])
+            &format!("{alpha};{} file:", &folder("notes")["in:".len()..])
         ),
         ["design.md", "image.png", "main.rs", "todo.txt"]
     );
@@ -229,8 +229,20 @@ fn a_folder_is_searched_alone() {
         ["image.png", "readme.txt", "todo.txt"]
     );
     // A folder by the end of its path, wherever it is.
-    assert_eq!(all(&engine, "folder:alpha/ ext:md"), ["design.md"]);
-    assert_eq!(all(&engine, "folder:projects/beta"), ["report.html"]);
+    assert_eq!(all(&engine, "in:alpha/ ext:md"), ["design.md"]);
+    assert_eq!(all(&engine, "in:projects/beta"), ["report.html"]);
+    // And by its name alone: what is in the folders that are named so.
+    assert_eq!(all(&engine, "folder:alph"), ["alpha"]);
+    assert_eq!(all(&engine, "in:alph"), ["design.md", "main.rs"]);
+    assert_eq!(
+        all(&engine, "capacitor in:alpha;beta"),
+        ["design.md", "main.rs"]
+    );
+    assert_eq!(
+        all(&engine, "in:projects ext:rs;html"),
+        ["main.rs", "report.html"]
+    );
+    assert_eq!(all(&engine, "in:projects;!alpha file:"), ["report.html"]);
     // Kinds of files next to it.
     assert_eq!(
         all(&engine, &format!("{} type:text;image", folder("notes"))),

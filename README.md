@@ -259,12 +259,13 @@ Then just type.
 | `type:spreadsheet` `type:audio;video` | a kind of file, or several: `folder`, `document`, `pdf`, `spreadsheet`, `presentation`, `text`, `code`, `image`, `audio`, `video`, `archive`, `executable`, `ebook` |
 | `ext:!wav` `type:!folder` | all but these: a value after `!` is left out, as in `type:audio ext:!wav`. So it is in the other filters: `name:!draft`, `size:!empty` |
 | `name:invoice` | in the file name only |
-| `path:projects` | anywhere in the full path (`in:` works too) |
+| `path:projects` | anywhere in the full path |
 | `content:invoice` | in the text only (`text:` works too) |
 | `regex:^IMG_\d+` | a regular expression |
 | `folder:` `file:` | only folders, only files; with a name, those of that name: `folder:src`, `file:main;lib` |
-| `folder:/mnt/video` | only what is in that folder, or in a folder inside it: `folder:/mnt/video ext:avi`; see [Searching in a folder](#searching-in-a-folder) |
-| `folder:~/Music;~/Videos` | in one of several folders; one after `!` is left out: `folder:~/Videos;!~/Videos/tmp` |
+| `in:video` | only what is in a folder of that name, or in a folder inside one: `in:video ext:avi`; see [Searching in a folder](#searching-in-a-folder) |
+| `in:/mnt/video` | only what is in that one folder, said by its path: `in:/mnt/video ext:avi` |
+| `in:~/Music;~/Videos` | in one of several folders; one after `!` is left out: `in:~/Videos;!~/Videos/tmp` |
 | `size:>10mb` `size:1kb..5mb` | by size (also `empty`, `tiny`, `small`, `medium`, `large`, `huge`, `gigantic`) |
 | `modified:today` `dm:7d` | by date: `today`, `yesterday`, `thisweek`, `lastmonth`, `3d`, `2w`, `6m`, `1y` |
 | `modified:2024-03` `modified:2024-01..2024-06` | a day, month or year, or a range |
@@ -280,8 +281,10 @@ The buttons next to the search box change that:
 - **“ab”** — match whole words only.
 - **.\*** — treat the search as a regular expression.
 
-Click a column header to sort by name, folder, size or date; click again to
-reverse, and a third time to return to sorting by relevance.
+Click a column header to sort by name, folder, type, size or date; click
+again to reverse, and a third time to return to sorting by relevance. The
+**Type** column shows a file's extension, and sorting by it puts the
+folders first and then the files of one kind next to each other.
 
 `AND`, `OR` and `NOT` are operators in capital letters only: `budget AND
 NOT draft` is `budget -draft`, while `this and that` looks for three
@@ -295,34 +298,64 @@ Anything says so when it sees the one where the other was likely meant.
 
 ### Searching in a folder
 
-`folder:` with a path after it lets through only what is in that folder:
-its files, its folders, and what those hold in turn. `folder:/mnt/video
-ext:avi` lists the AVI files there and nowhere else — on Windows,
-`folder:D:\Video ext:avi`.
+Two filters are about folders, and they say different things. `folder:`
+says what a result *is*: `folder:video` lists the folders named so.
+`in:` says where a result *is*: `in:video` lists what those folders hold.
 
-- The path is taken folder name by folder name, and upper and lower case
-  count for as little as elsewhere: `/mnt/video2` is another folder, and
-  so is `/backup/mnt/video`.
-- `~` is your home folder: `folder:~/Music`.
-- A path with spaces in it goes in quotes: `folder:"/mnt/my films"`.
+**By its name.** `in:` with a name after it lets through only what is in
+a folder of that name: its files, its folders, and what those hold in
+turn. `in:video ext:avi` lists the AVI files in every folder named
+`video`, wherever it is.
+
+- The name is matched as names are everywhere else: a part of it will do,
+  and upper and lower case and accents do not count. `in:video` looks in
+  `Video`, `Videos` and `Old videos` alike — in the folders that
+  `folder:video` lists.
+- A name that is slightly misspelt is put right when nothing is found
+  otherwise, as any word is: `in:vidoes` looks in `Videos`, and says so.
+- `*` and `?` make it exact: `in:video?` is `Videos` and `Video2`, not
+  `Video`, and `in:"old videos"` has the space in quotes.
+- The folders you chose to index count as well, and the folders they are
+  in: `in:documents` finds what was indexed as `/home/ann/Documents`.
+- A name that is no folder's holds nothing to find, and Anything says
+  that there is no folder named like it.
+
+**By its path.** A path after `in:` — anything with a `/` or `\` in it —
+is one folder and no other: `in:/mnt/video ext:avi` lists the AVI files
+there and nowhere else. On Windows, `in:D:\Video ext:avi`.
+
+- The path is taken folder name by folder name, and here a part of a name
+  will not do: `/mnt/video2` is another folder, and so is
+  `/backup/mnt/video`.
+- `~` is your home folder: `in:~/Music`.
+- A path with spaces in it goes in quotes: `in:"/mnt/my films"`.
 - `*` and `?` stand for characters of one folder name:
-  `folder:/mnt/vid*`, `folder:~/Projects/*/src`.
+  `in:/mnt/vid*`, `in:~/Projects/*/src`.
 - A path that does not begin at the top — with `/`, `~` or a drive — is
-  the end of a path, wherever the folder is: `folder:projects/atlas` is
-  every folder `atlas` in a folder `projects`, and `folder:video/` every
-  folder named `video`.
-- Several folders are separated by `;`, and a folder after `!` is left
-  out: `folder:~/Music;~/Videos;!~/Videos/tmp`. `-folder:/mnt/video` (or
-  `folder:!/mnt/video`) is everything that is not in there.
+  the end of a path, wherever the folder is: `in:projects/atlas` is
+  every folder `atlas` in a folder `projects`, and `in:video/` every
+  folder named exactly `video`.
 - A folder that is not in the index — mistyped, or on a drive that was
   never added under **Settings → Folders** — holds nothing to find, and
   Anything says that there is no such folder.
 
-Without a path — `folder:video`, with no `/` or `\` in it — what follows
-is a folder's *name*, and what is listed are the folders of that name, not
-what they hold. A folder has no extension and no size, so `folder:video
-ext:avi` can find nothing; Anything says so, and how the files in a folder
-are asked for.
+**Several of them.** Folders are separated by `;`, by name or by path,
+and a folder after `!` is left out: `in:music;videos`,
+`in:~/Music;~/Videos;!~/Videos/tmp`, `in:video;!tmp`. `-in:/mnt/video`
+(or `in:!/mnt/video`) is everything that is not in there.
+
+`folder:` lists folders whatever comes after it. A folder has no
+extension and no size, so `folder:video ext:avi` can find nothing;
+Anything says so, and that `in:video` is how the files in a folder are
+asked for. With a path, `folder:projects/atlas` is the folders with that
+in their own path, as a word with a `/` in it is looked for in the path
+of any result.
+
+> Before version 0.10, what is in a folder was asked for with `folder:`
+> and the folder's path (`folder:/mnt/video ext:avi`). That is `in:` now.
+> Filters and saved searches that were written the old way are read as
+> they were meant, and Anything says what to write instead where it sees
+> the old way typed.
 
 ### Filters
 
@@ -353,9 +386,9 @@ search may be:
 | music, without the recordings | `type:audio ext:!wav` |
 | photos, and no icons | `type:image size:>1mb` |
 | what you worked on lately | `type:document modified:30d` |
-| the films on one drive, and no others | `folder:/mnt/video ext:avi;mkv;mp4` |
-| two folders, without one that is in them | `folder:~/Music;~/Videos;!~/Videos/tmp` |
-| one project, wherever it is kept | `folder:projects/atlas` |
+| the films on one drive, and no others | `in:/mnt/video ext:avi;mkv;mp4` |
+| two folders, without one that is in them | `in:~/Music;~/Videos;!~/Videos/tmp` |
+| one project, wherever it is kept | `in:atlas` |
 
 A filter that is a folder narrows a search down to that folder (see
 [Searching in a folder](#searching-in-a-folder)): with it on, whatever you
@@ -1102,12 +1135,13 @@ anything-cli search -c '"net revenue"' ext:pdf   # contents only, an exact phras
 anything-cli search -n -- '*.xlsx' -draft    # names only; `--` lets a term start with `-`
 anything-cli search budget --json            # machine-readable output
 anything-cli search budget -p | xargs -d '\n' ls -l   # paths only, for scripts
-anything-cli search holiday folder:/mnt/video ext:avi   # in one folder only (and the folders in it)
+anything-cli search holiday in:video ext:avi  # only in folders named like that (and the folders in them)
+anything-cli search holiday in:/mnt/video ext:avi   # in one folder only, by its path
 anything-cli search 'type:audio;video' 'ext:!wav' -- -draft   # several kinds, all but one extension
 anything-cli search --filter video holiday   # only what a filter lets through; without words, all of it
 anything-cli filters                         # list the filters
 anything-cli filters add Parity 'ext:sfv;par;par2'   # add one of your own, or change one; `filters remove`, `filters reset`
-anything-cli filters add Films 'folder:/mnt/video' 'ext:avi;mkv'   # a filter for what is in a folder
+anything-cli filters add Films 'in:/mnt/video' 'ext:avi;mkv'   # a filter for what is in a folder
 anything-cli status                          # what is indexed
 anything-cli roots                           # list, add or remove indexed folders
 anything-cli roots add /mnt/video --names-only   # add a folder to be found by name only: nothing in it is read; `--contents` has it read after all

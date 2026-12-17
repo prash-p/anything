@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use anything_core::content::ContentPlan;
 use anything_core::engine::Engine;
+use anything_core::filetypes::extension_of;
 use anything_core::search::{highlight_name, Hit, SearchRequest, SearchResults, SortKey};
 use anything_core::table::{split_path, EntryInfo};
 use anything_core::text::format_size;
@@ -38,6 +39,8 @@ pub struct RowInfo {
     pub path: String,
     /// The containing folder as shown in the list (home folder shortened).
     pub folder_text: String,
+    /// What kind of file it is, as the list is sorted by it: the extension.
+    pub type_text: String,
     pub size_text: String,
     pub modified_text: String,
 }
@@ -47,6 +50,7 @@ impl RowInfo {
         RowInfo {
             path: info.path(),
             folder_text: shorten_home(&info.dir),
+            type_text: type_text(&info.name, info.is_dir),
             size_text: if info.is_dir {
                 String::new()
             } else {
@@ -56,6 +60,18 @@ impl RowInfo {
             info,
         }
     }
+}
+
+/// What the Type column says of an entry: its extension in small letters,
+/// which is what the column sorts by (see [`SortKey::Type`]). A folder is
+/// a folder, and a file without an extension says nothing.
+fn type_text(name: &str, is_dir: bool) -> String {
+    if is_dir {
+        return "Folder".to_string();
+    }
+    extension_of(name)
+        .map(str::to_lowercase)
+        .unwrap_or_default()
 }
 
 /// Replace the user's home folder at the start of `path` with `~`.
@@ -451,8 +467,11 @@ impl ResultsView {
             .cell_layout(Layout::left_to_right(Align::Center))
             .auto_shrink(false)
             .min_scrolled_height(0.0)
-            .column(Column::initial(340.0).at_least(140.0).clip(true))
+            // The widths the columns begin with fit the window as it first
+            // comes up, with the preview beside the list.
+            .column(Column::initial(280.0).at_least(140.0).clip(true))
             .column(Column::remainder().at_least(120.0).clip(true))
+            .column(Column::initial(60.0).at_least(44.0).clip(true))
             .column(Column::initial(84.0).at_least(56.0).clip(true))
             .column(Column::initial(132.0).at_least(80.0).clip(true));
         if let Some(row) = self.scroll_to.take() {
@@ -466,6 +485,7 @@ impl ResultsView {
                 for (label, key) in [
                     ("Name", SortKey::Name),
                     ("Folder", SortKey::Path),
+                    ("Type", SortKey::Type),
                     ("Size", SortKey::Size),
                     ("Modified", SortKey::Modified),
                 ] {
@@ -596,6 +616,24 @@ impl ResultsView {
                                 &info.folder_text,
                                 &small_font,
                                 palette.dim,
+                            );
+                        }
+                    });
+                    // Type.
+                    row.col(|ui| {
+                        if let Some(info) = &info {
+                            let cell = ui.max_rect();
+                            let line_y = if two_lines {
+                                cell.top() + 6.0
+                            } else {
+                                cell.center().y - 8.0
+                            };
+                            paint_line(
+                                ui,
+                                cell.left() + 2.0,
+                                line_y,
+                                cell.width() - 4.0,
+                                plain_job(&info.type_text, &small_font, palette.dim),
                             );
                         }
                     });
@@ -987,6 +1025,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_type_of_an_entry_is_its_extension() {
+        assert_eq!(type_text("Report Final.DOCX", false), "docx");
+        assert_eq!(type_text("archive.tar.gz", false), "gz");
+        assert_eq!(type_text("Makefile", false), "");
+        assert_eq!(type_text(".bashrc", false), "");
+        // A folder has none, whatever its name ends in.
+        assert_eq!(type_text("backup.old", true), "Folder");
+    }
 
     fn hits(ids: &[u64]) -> Vec<Hit> {
         ids.iter()

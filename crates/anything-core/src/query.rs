@@ -14,10 +14,14 @@
 //! modified:today  modified:7d  modified:2024-05  modified:>2024-01-01
 //! folder:  file:           only folders / only files
 //! folder:src  file:a;b     only those of them with such a name
-//! folder:/mnt/video        only what is in that folder, or further in
-//! folder:~/a;~/b;!~/a/tmp  in one of several folders, and not in another
+//! in:video                 only what is in a folder with such a name
+//! in:/mnt/video            only what is in that folder, or further in
+//! in:~/a;~/b;!~/a/tmp      in one of several folders, and not in another
 //! regex:^IMG_\d+           regular expression
 //! ```
+//!
+//! `folder:` says what an entry is, and `in:` where it is. `folder:video`
+//! lists the folders named so, and `in:video` what those folders hold.
 //!
 //! `AND`, `OR` and `NOT` are operators in capital letters only; in small
 //! letters, and in quotes, they are words like any other.
@@ -70,6 +74,9 @@ pub enum Scope {
     Path,
     /// File content only.
     Content,
+    /// The name of a folder the entry is in: the one that holds it, or one
+    /// further up (`in:video`). Never the entry's own name.
+    Folder,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -122,7 +129,8 @@ pub enum AtomKind {
     /// The folders are paths as they were typed (see [`crate::matcher`] for
     /// how they are read): `/mnt/video` and `C:\Videos` are those folders,
     /// `~/Music` is in the home folder, and `projects/atlas` or `video/` is
-    /// any folder whose path ends that way.
+    /// any folder whose path ends that way. A folder that is asked for by
+    /// its name alone (`in:video`) is a term of [`Scope::Folder`] instead.
     In {
         any: Vec<String>,
         none: Vec<String>,
@@ -173,13 +181,32 @@ impl Query {
         self.groups.iter().flat_map(|g| g.alts.iter())
     }
 
-    /// Why the query can find nothing, where each part of it makes sense
-    /// and only the whole does not: `folder:video ext:avi` asks for folders
-    /// that are files with an extension. It is what somebody writes who
-    /// wants the files *in* a folder, so that is what the answer is about.
+    /// Why the query finds nothing, or not what was most likely meant,
+    /// where each part of it makes sense and only the whole does not.
+    ///
+    /// `folder:video ext:avi` asks for folders that are files with an
+    /// extension, and can find nothing. `folder:/mnt/video holiday` asks
+    /// for the folders of that path that are named `holiday`, and not for
+    /// what is in the folder — which is what `folder:` with a path meant
+    /// before there was `in:`. Both are what somebody writes who wants what
+    /// is *in* a folder, so that is what the answer is about.
     pub fn contradiction(&self) -> Option<String> {
         let folders = |atom: &Atom| {
             !atom.negated && (atom.is_dir == Some(true) || atom.kind == AtomKind::IsDir(true))
+        };
+        // What was written after `folder:`, to say it again after `in:`.
+        let folder_of = |group: &Group| {
+            group.alts.iter().find_map(|atom| match &atom.kind {
+                AtomKind::Text { text, .. } | AtomKind::Glob { pattern: text, .. } => {
+                    let quote = if text.contains(char::is_whitespace) {
+                        "\""
+                    } else {
+                        ""
+                    };
+                    Some(format!("in:{quote}{text}{quote}"))
+                }
+                _ => None,
+            })
         };
         let files = |atom: &Atom| {
             !atom.negated
@@ -190,17 +217,31 @@ impl Query {
                         _ => false,
                     })
         };
-        let only_folders = self.groups.iter().any(|g| g.alts.iter().all(folders));
+        let only_folders = self.groups.iter().find(|g| g.alts.iter().all(folders));
         let only_files = self.groups.iter().any(|g| g.alts.iter().all(files));
-        (only_folders && only_files).then(|| {
-            let example = if cfg!(windows) {
-                r"folder:C:\Videos"
-            } else {
-                "folder:/mnt/video"
-            };
-            format!(
+        if let (Some(group), true) = (only_folders, only_files) {
+            let example = folder_of(group).unwrap_or_else(|| "in:video".to_string());
+            return Some(format!(
                 "\u{201c}folder:\u{201d} lists folders only, so nothing here can match. \
-                 To search inside a folder, write its path: {example}"
+                 To search inside a folder, write \u{201c}in:\u{201d} instead: {example}"
+            ));
+        }
+        // A path after `folder:`, and something else to look for.
+        let at_a_path = |atom: &Atom| {
+            folders(atom)
+                && match &atom.kind {
+                    AtomKind::Text { text, .. } | AtomKind::Glob { pattern: text, .. } => {
+                        is_place(text)
+                    }
+                    _ => false,
+                }
+        };
+        let group = self.groups.iter().find(|g| g.alts.iter().all(at_a_path))?;
+        (self.groups.len() > 1).then(|| {
+            format!(
+                "\u{201c}folder:\u{201d} lists folders, here those of a path. \
+                 To search inside a folder, write \u{201c}in:\u{201d} instead: {}",
+                folder_of(group).unwrap_or_default()
             )
         })
     }
@@ -298,16 +339,16 @@ pub fn parse(input: &str, options: &SearchOptions, now: Now) -> Query {
             }
         }
     }
-    // One thing at a time: `folder: /mnt/video ext:avi` is put right by
-    // taking the space out.
+    // One thing at a time: `in: /mnt/video ext:avi` is put right by taking
+    // the space out.
     if let Some(contradiction) = query.contradiction().filter(|_| !apart) {
         query.warnings.push(contradiction);
     }
     query
 }
 
-/// `type: video`, `folder: /mnt/video`: a filter and, after a space, what
-/// was meant to be its value. Returns the two as they are written together.
+/// `type: video`, `in: /mnt/video`: a filter and, after a space, what was
+/// meant to be its value. Returns the two as they are written together.
 ///
 /// The words are read as they stand all the same, a filter that asks for
 /// nothing and a word to search for: what is pasted into the search box
@@ -326,12 +367,12 @@ fn written_apart(word: &RawWord, next: &RawWord, now: Now) -> Option<String> {
     if !value.is_empty() || next.not || known(next).is_some() {
         return None;
     }
-    // `folder:` and `file:` say something alone; only a path after
-    // `folder:` cannot have been meant as a word of its own.
-    let folders = asks_for == one(Some(Atom::new(AtomKind::IsDir(true))));
-    let meant = asks_for.is_empty() || (folders && is_place(&next.text));
+    // `folder:` and `file:` say something alone, and what comes after them
+    // is a word of its own.
     let quote = if next.had_quotes { "\"" } else { "" };
-    meant.then(|| format!("{}{quote}{}{quote}", word.text, next.text))
+    asks_for
+        .is_empty()
+        .then(|| format!("{}{quote}{}{quote}", word.text, next.text))
 }
 
 enum Word {
@@ -669,8 +710,8 @@ fn one_of<T: PartialEq>(
     one(Some(Atom::new(kind(any))))
 }
 
-/// Is this value of `folder:` a path, and so a place to look in, and not
-/// part of a folder's name?
+/// Is this value of `in:` a path, and so one folder (or the end of the
+/// path of some), and not part of a folder's name?
 fn is_place(text: &str) -> bool {
     let drive = matches!(text.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic());
     text.contains(['/', '\\']) || text == "~" || drive
@@ -680,19 +721,14 @@ fn is_place(text: &str) -> bool {
 /// (`folder:src`, `file:a;b`), those of them whose name matches one, and
 /// none whose name matches one after a `!`.
 ///
-/// A value of `folder:` that is a path says where to look instead, and
-/// lets through whatever is there: `folder:/mnt/video`.
+/// They say what an entry is, never where it is: a path after one of them
+/// (`folder:projects/atlas`) is looked for in the entry's own path, as a
+/// word with a separator in it is anywhere else. Where to look is said
+/// with `in:` (see [`inside`]).
 fn entry_kind(value: &RawWord, folders: bool) -> Clauses {
-    let (mut any, mut none) = (Vec::new(), Vec::new());
     let (mut names, mut not_names) = (Vec::new(), Vec::new());
     for (item, excluded) in list_items(value, &[';']) {
-        if folders && is_place(&item.text) {
-            if excluded {
-                none.push(item.text);
-            } else {
-                any.push(item.text);
-            }
-        } else if let Some(kind) = text_atom(&item, Scope::Name) {
+        if let Some(kind) = text_atom(&item, Scope::Name) {
             let atom = Atom {
                 negated: excluded,
                 kind,
@@ -705,13 +741,52 @@ fn entry_kind(value: &RawWord, folders: bool) -> Clauses {
             }
         }
     }
-    if any.is_empty() && none.is_empty() && names.is_empty() && not_names.is_empty() {
+    if names.is_empty() && not_names.is_empty() {
         return one(Some(Atom::new(AtomKind::IsDir(folders))));
+    }
+    let mut clauses = Clauses::new();
+    if !names.is_empty() {
+        clauses.push(names);
+    }
+    clauses.extend(not_names.into_iter().map(|atom| vec![atom]));
+    clauses
+}
+
+/// `in:`: where to look. It lets through what is in a folder — what the
+/// folder holds, and what the folders in it hold — and not the folder
+/// itself.
+///
+/// The folder is said by its name or by its path. A name (`in:video`) is
+/// every folder whose name matches it, as `folder:video` lists them,
+/// wherever they are. A path (`in:/mnt/video`, `in:~/Music`,
+/// `in:projects/atlas`) is that folder; see [`AtomKind::In`]. Several are
+/// separated by `;`, and one after a `!` is left out.
+fn inside(value: &RawWord) -> Clauses {
+    let (mut any, mut none) = (Vec::new(), Vec::new());
+    let (mut names, mut not_names) = (Vec::new(), Vec::new());
+    for (item, excluded) in list_items(value, &[';']) {
+        if is_place(&item.text) {
+            if excluded {
+                none.push(item.text);
+            } else {
+                any.push(item.text);
+            }
+        } else if let Some(kind) = text_atom(&item, Scope::Folder) {
+            let atom = Atom {
+                negated: excluded,
+                ..Atom::new(kind)
+            };
+            if excluded {
+                not_names.push(atom);
+            } else {
+                names.push(atom);
+            }
+        }
     }
     let mut clauses = Clauses::new();
     let mut wanted = Vec::new();
     if !any.is_empty() {
-        // Places alone are one atom, so that they can be an alternative
+        // Paths alone are one atom, so that they can be an alternative
         // and be excluded like any other filter.
         let none = if names.is_empty() {
             std::mem::take(&mut none)
@@ -730,6 +805,59 @@ fn entry_kind(value: &RawWord, folders: bool) -> Clauses {
     }
     clauses.extend(not_names.into_iter().map(|atom| vec![atom]));
     clauses
+}
+
+/// A search as it was written before `in:` said where to look: `folder:`
+/// with a path after it (`folder:/mnt/video`, `folder:~/a;!~/a/tmp`) meant
+/// what is in that folder, which is `in:` with the same path now. Returns
+/// the search as it is written today, or `None` if it is that already.
+///
+/// For searches that were kept by an earlier version (filters, saved and
+/// recent searches). Only a `folder:` whose every value is a path is
+/// rewritten; with a name among them it said two things at once, and is
+/// left as it is.
+pub fn folder_paths_to_in(input: &str) -> Option<String> {
+    // The words, as `split_words` takes the text apart.
+    let mut spans = Vec::new();
+    let (mut start, mut in_quote) = (None, false);
+    for (at, c) in input.char_indices() {
+        let ends = !in_quote && (c == '|' || c.is_whitespace());
+        if c == '"' {
+            in_quote = !in_quote;
+        }
+        match (start, ends) {
+            (Some(from), true) => {
+                spans.push(from..at);
+                start = None;
+            }
+            (None, false) => start = Some(at),
+            _ => {}
+        }
+    }
+    spans.extend(start.map(|from| from..input.len()));
+
+    let mut rewritten = input.to_string();
+    // Back to front, so that the places of earlier words stay valid.
+    for span in spans.into_iter().rev() {
+        let word = &input[span.clone()];
+        let excluded = usize::from(word.starts_with(['-', '!']));
+        let body = &word[excluded..];
+        let Some(key) = ["folder:", "folders:", "dir:"].into_iter().find(|key| {
+            body.get(..key.len())
+                .is_some_and(|written| written.eq_ignore_ascii_case(key))
+        }) else {
+            continue;
+        };
+        let [Word::Text(value)] = &split_words(&body[key.len()..])[..] else {
+            continue;
+        };
+        let items = list_items(value, &[';']);
+        if !items.is_empty() && items.iter().all(|(item, _)| is_place(&item.text)) {
+            let at = span.start + excluded;
+            rewritten.replace_range(at..at + key.len(), "in:");
+        }
+    }
+    (rewritten != input).then_some(rewritten)
 }
 
 /// Returns `None` when `key` is not a filter keyword (the word is then plain
@@ -792,7 +920,8 @@ fn parse_filter(
             })
         }
         "name" => scoped(Scope::Name),
-        "path" | "in" => scoped(Scope::Path),
+        "path" => scoped(Scope::Path),
+        "in" => inside(value),
         "content" | "contents" | "text" => scoped(Scope::Content),
         "regex" | "re" => {
             // As it is written: a `!` is the expression's.
@@ -1373,18 +1502,40 @@ mod tests {
             [[Atom::new(text("budget")), named("src", true)]]
         );
         assert!(p("budget | folder:src").warnings.is_empty());
+        // A path is no other thing than a name: it is the folder's own
+        // that is looked at, and never what is in the folder.
+        for place in ["/mnt/video", "~/Music", "projects/atlas", r"C:\Videos"] {
+            let q = p(&format!("folder:{place}"));
+            assert_eq!(groups(&q), [[named(place, true)]], "{place}");
+            assert_eq!(q.warnings, Vec::<String>::new(), "{place}");
+        }
+        assert_eq!(
+            groups(&p("folder:/mnt/video;music")),
+            [[named("/mnt/video", true), named("music", true)]]
+        );
+        assert_eq!(groups(&p("file:src/main")), [[named("src/main", false)]]);
+    }
+
+    /// The atom of `in:t`, where `t` is a name.
+    fn in_named(t: &str) -> Atom {
+        Atom::new(AtomKind::Text {
+            text: t.into(),
+            scope: Scope::Folder,
+            quoted: false,
+            open_quote: false,
+        })
     }
 
     #[test]
-    fn folder_with_a_path_is_where_to_look() {
+    fn in_with_a_path_is_where_to_look() {
         assert_eq!(
-            groups(&p("folder:/mnt/video ext:avi")),
+            groups(&p("in:/mnt/video ext:avi")),
             [
                 vec![places(&["/mnt/video"], &[])],
                 vec![Atom::new(AtomKind::Ext(vec!["avi".into()]))],
             ]
         );
-        assert!(p("folder:/mnt/video ext:avi").warnings.is_empty());
+        assert!(p("in:/mnt/video ext:avi").warnings.is_empty());
         // The paths of other systems, of the home folder, and ends of paths.
         for place in [
             r"C:\Videos",
@@ -1396,31 +1547,31 @@ mod tests {
             "/",
         ] {
             assert_eq!(
-                groups(&p(&format!("folder:{place}"))),
+                groups(&p(&format!("in:{place}"))),
                 [[places(&[place], &[])]],
                 "{place}"
             );
         }
         // Several folders, and folders to leave out, are one atom.
         assert_eq!(
-            groups(&p("folder:/mnt/video;~/Music")),
+            groups(&p("in:/mnt/video;~/Music")),
             [[places(&["/mnt/video", "~/Music"], &[])]]
         );
         assert_eq!(
-            groups(&p("folder:/mnt/video;!/mnt/video/tmp;/mnt/music")),
+            groups(&p("in:/mnt/video;!/mnt/video/tmp;/mnt/music")),
             [[places(&["/mnt/video", "/mnt/music"], &["/mnt/video/tmp"])]]
         );
         assert_eq!(
-            groups(&p("folder:!/mnt/tmp;!/mnt/old")),
+            groups(&p("in:!/mnt/tmp;!/mnt/old")),
             [[places(&[], &["/mnt/tmp", "/mnt/old"])]]
         );
         // And so can be excluded, or be an alternative, like any filter.
         assert_eq!(
-            groups(&p("-folder:/mnt/video")),
+            groups(&p("-in:/mnt/video")),
             [[not(places(&["/mnt/video"], &[]))]]
         );
         assert_eq!(
-            groups(&p("folder:/mnt/video | folder:/mnt/music | budget")),
+            groups(&p("in:/mnt/video | in:/mnt/music | budget")),
             [[
                 places(&["/mnt/video"], &[]),
                 places(&["/mnt/music"], &[]),
@@ -1429,19 +1580,128 @@ mod tests {
         );
         // In quotes a path may have spaces, and separators of lists.
         assert_eq!(
-            groups(&p(r#"folder:"/mnt/my videos;old";/mnt/music"#)),
+            groups(&p(r#"in:"/mnt/my videos;old";/mnt/music"#)),
             [[places(&["/mnt/my videos;old", "/mnt/music"], &[])]]
         );
-        // A path next to a name: in the one, or a folder named the other.
+    }
+
+    #[test]
+    fn in_with_a_name_is_every_folder_named_so() {
+        // One atom, which is no word of the name of what is found.
+        assert_eq!(groups(&p("in:video")), [[in_named("video")]]);
         assert_eq!(
-            groups(&p("folder:/mnt/video;music;!/mnt/video/tmp")),
+            groups(&p("in:video ext:avi")),
             [
-                vec![places(&["/mnt/video"], &[]), named("music", true)],
+                vec![in_named("video")],
+                vec![Atom::new(AtomKind::Ext(vec!["avi".into()]))],
+            ]
+        );
+        assert!(p("in:video ext:avi").warnings.is_empty());
+        let q = p("in:vid*");
+        assert_eq!(
+            q.groups[0].alts[0].kind,
+            AtomKind::Glob {
+                pattern: "vid*".into(),
+                scope: Scope::Folder
+            }
+        );
+        let q = p(r#"in:"my films""#);
+        assert_eq!(
+            q.groups[0].alts[0].kind,
+            AtomKind::Text {
+                text: "my films".into(),
+                scope: Scope::Folder,
+                quoted: true,
+                open_quote: false
+            }
+        );
+        // Several names: in any of them. One left out: in none such.
+        assert_eq!(
+            groups(&p("in:video;music")),
+            [[in_named("video"), in_named("music")]]
+        );
+        assert_eq!(
+            groups(&p("in:video;!tmp")),
+            [vec![in_named("video")], vec![not(in_named("tmp"))]]
+        );
+        assert_eq!(groups(&p("in:!tmp")), [[not(in_named("tmp"))]]);
+        assert_eq!(groups(&p("-in:tmp")), [[not(in_named("tmp"))]]);
+        assert_eq!(
+            groups(&p("budget | in:video")),
+            [[Atom::new(text("budget")), in_named("video")]]
+        );
+        // A path next to a name: in the one, or in a folder named the other.
+        assert_eq!(
+            groups(&p("in:/mnt/video;music;!/mnt/video/tmp")),
+            [
+                vec![places(&["/mnt/video"], &[]), in_named("music")],
                 vec![places(&[], &["/mnt/video/tmp"])],
             ]
         );
-        // `file:` has no places: a path is searched for in the file's.
-        assert_eq!(groups(&p("file:src/main")), [[named("src/main", false)]]);
+        // Still being typed: nothing is asked for yet.
+        for typing in ["in:", "in:;", "in:!", "in:*"] {
+            assert!(p(typing).is_empty(), "{typing}");
+            assert!(p(typing).warnings.is_empty(), "{typing}");
+        }
+        // It is not what `path:` is any more, which looks at the entry's
+        // own path.
+        assert_ne!(p("in:video"), p("path:video"));
+    }
+
+    #[test]
+    fn searches_of_before_are_written_as_they_are_now() {
+        for (before, now) in [
+            ("folder:/mnt/video ext:avi", "in:/mnt/video ext:avi"),
+            (
+                "holiday folder:~/Music;~/Videos;!~/Videos/tmp",
+                "holiday in:~/Music;~/Videos;!~/Videos/tmp",
+            ),
+            ("-folder:/mnt/video", "-in:/mnt/video"),
+            ("folder:!/mnt/video", "in:!/mnt/video"),
+            (
+                "NOT Folder:video/ | dir:projects/atlas",
+                "NOT in:video/ | in:projects/atlas",
+            ),
+            (
+                r"folders:C:\Videos;D: type:video",
+                r"in:C:\Videos;D: type:video",
+            ),
+            (
+                r#"a folder:"/mnt/my films" "folder:/x" b"#,
+                r#"a in:"/mnt/my films" "folder:/x" b"#,
+            ),
+            ("ext:avi|folder:/mnt/video", "ext:avi|in:/mnt/video"),
+            (
+                "caf\u{e9} folder:/caf\u{e9}/\u{fc}",
+                "caf\u{e9} in:/caf\u{e9}/\u{fc}",
+            ),
+        ] {
+            assert_eq!(folder_paths_to_in(before).as_deref(), Some(now), "{before}");
+            // Once is enough.
+            assert_eq!(folder_paths_to_in(now), None, "{now}");
+        }
+        // What it means now is what it meant then.
+        assert_eq!(
+            groups(&p(&folder_paths_to_in("folder:/a;!/a/b x").unwrap())),
+            [vec![places(&["/a"], &["/a/b"])], vec![Atom::new(text("x"))]]
+        );
+        // Nothing to do: folders by their name, a name among the paths,
+        // nothing after it, and what is no filter at all.
+        for as_it_is in [
+            "",
+            "budget 2024",
+            "folder:",
+            "folder:src",
+            "folder:src;lib ext:rs",
+            "folder:/mnt/video;music",
+            "file:src/main",
+            "path:/mnt/video",
+            "myfolder:/mnt/video",
+            r#""folder:/mnt/video""#,
+            "folder: /mnt/video",
+        ] {
+            assert_eq!(folder_paths_to_in(as_it_is), None, "{as_it_is}");
+        }
     }
 
     #[test]
@@ -1633,8 +1893,9 @@ mod tests {
             ("Size: >10mb", "Size:>10mb"),
             ("content: invoice", "content:invoice"),
             (r#"content: "net revenue""#, r#"content:"net revenue""#),
-            ("folder: /mnt/video ext:avi", "folder:/mnt/video"),
-            (r"folder: C:\Videos", r"folder:C:\Videos"),
+            ("in: /mnt/video ext:avi", "in:/mnt/video"),
+            (r"in: C:\Videos", r"in:C:\Videos"),
+            ("budget in: video", "in:video"),
         ] {
             let q = p(query);
             assert_eq!(q.warnings.len(), 1, "{query}: {:?}", q.warnings);
@@ -1658,6 +1919,7 @@ mod tests {
             "ext: | budget",
             "ext: NOT budget",
             "folder: budget",
+            "folder: /mnt/video",
             "file: /mnt/video",
             "file: budget",
             r#""type:" video"#,
@@ -1680,14 +1942,51 @@ mod tests {
         ] {
             let q = p(query);
             assert_eq!(q.warnings.len(), 1, "{query}");
-            assert!(q.warnings[0].contains("write its path"), "{query}");
+            assert!(q.warnings[0].contains("nothing here can match"), "{query}");
             assert_eq!(q.contradiction().as_ref(), q.warnings.first(), "{query}");
+        }
+        // What to write instead is said with what was written.
+        for (query, instead) in [
+            ("folder:video ext:avi", "instead: in:video"),
+            ("folder:/mnt/video ext:avi", "instead: in:/mnt/video"),
+            (r#"folder:"my films" ext:avi"#, r#"instead: in:"my films""#),
+            ("folder:vid* ext:avi", "instead: in:vid*"),
+            ("folder: ext:avi", "instead: in:video"),
+            ("folder: /mnt/video ext:avi", "instead: in:video"),
+        ] {
+            let q = p(query);
+            assert_eq!(q.warnings.len(), 1, "{query}");
+            assert!(
+                q.warnings[0].ends_with(instead),
+                "{query}: {:?}",
+                q.warnings
+            );
+        }
+        // A path after `folder:` next to something else to look for is what
+        // was written for "in that folder" once.
+        for (query, instead) in [
+            ("folder:/mnt/video holiday", "instead: in:/mnt/video"),
+            ("holiday folder:~/Videos", "instead: in:~/Videos"),
+            ("folder:video/ modified:today", "instead: in:video/"),
+        ] {
+            let q = p(query);
+            assert_eq!(q.warnings.len(), 1, "{query}");
+            assert!(q.warnings[0].contains("those of a path"), "{query}");
+            assert!(
+                q.warnings[0].ends_with(instead),
+                "{query}: {:?}",
+                q.warnings
+            );
         }
         for query in [
             "folder:",
             "folder:video budget",
-            "folder:/mnt/video ext:avi",
-            "folder:video/ ext:avi",
+            "folder:/mnt/video",
+            "folder:/mnt/video | holiday",
+            "in:/mnt/video ext:avi",
+            "in:video/ ext:avi",
+            "in:video ext:avi",
+            "in:video folder:",
             "folder:video | ext:avi",
             "folder:video -ext:avi",
             "folder:video ext:!avi",
@@ -1958,16 +2257,17 @@ mod tests {
         );
         // Terms restricted to one place keep their restriction.
         assert_eq!(
-            found("name:budget content:plan folder:src file:"),
+            found("name:budget content:plan folder:src file: in:video"),
             [
                 ("budget".to_string(), Scope::Name),
                 ("plan".to_string(), Scope::Content),
                 ("src".to_string(), Scope::Name),
+                ("video".to_string(), Scope::Folder),
             ]
         );
         // Excluded in any way, a word is not a plain term; nor is a place.
         assert_eq!(
-            found("tax NOT draft name:!old AND plan folder:/mnt/video NOT"),
+            found("tax NOT draft name:!old AND plan in:/mnt/video -in:tmp NOT"),
             [any("tax"), any("plan")]
         );
         assert_eq!(found("-folder:src NOT -bill"), [any("bill")]);
