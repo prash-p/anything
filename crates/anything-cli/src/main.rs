@@ -175,7 +175,7 @@ enum FiltersAction {
         /// What the filter is called
         name: String,
         /// What it lets through, in the search syntax: `ext:mp4;mkv`,
-        /// `type:image size:>1mb`, `folder:/mnt/video ext:avi` (see
+        /// `type:image size:>1mb`, `in:/mnt/video ext:avi` (see
         /// `anything-cli syntax`). Several arguments are put together.
         #[arg(required = true, allow_hyphen_values = true)]
         search: Vec<String>,
@@ -316,18 +316,22 @@ FILTERS
                                  out (type:audio ext:!wav); so it is in
                                  name:!draft, size:!empty and the others
   name:invoice                   file name only
-  path:projects   in:projects    anywhere in the full path
+  path:projects                  anywhere in the full path
   content:invoice text:invoice   file contents only
   regex:^IMG_\\d+                 regular expression
   folder:  file:                 only folders / only files
   folder:src  file:main;lib      only those of them with such a name
-  folder:/mnt/video              only what is in that folder, or in a folder
-                                 inside it: folder:/mnt/video ext:avi
-  folder:~/Music;~/Videos        in one of several folders; after a `!`, a
-  folder:~/Videos;!~/Videos/tmp  folder is left out. `~` is the home folder,
-  folder:projects/atlas          and a path that does not begin at the top
-  folder:\"/mnt/my films\"        is any folder whose path ends that way
-                                 (folder:video/ for every folder named
+  in:video                       only what is in a folder with such a name,
+                                 or in a folder inside one: in:video ext:avi
+                                 looks in Video, Videos and Old videos,
+                                 wherever they are
+  in:/mnt/video                  only what is in that one folder, or in a
+                                 folder inside it: in:/mnt/video ext:avi
+  in:~/Music;~/Videos            in one of several folders; after a `!`, a
+  in:~/Videos;!~/Videos/tmp      folder is left out. `~` is the home folder,
+  in:projects/atlas              and a path that does not begin at the top
+  in:\"/mnt/my films\"            is any folder whose path ends that way
+                                 (in:video/ for the folders named exactly
                                  video). Quotes keep a path with spaces
                                  together.
   size:>10mb  size:1kb..5mb      size (also: empty, tiny, small, medium,

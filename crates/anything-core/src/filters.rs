@@ -3,7 +3,7 @@
 //!
 //! A filter is a name and a piece of the search language (see
 //! [`crate::query`]): `type:video`, `ext:mp4;mkv`, `ext:sfv;par;par2`,
-//! `type:image size:>1mb`, `folder:/mnt/video ext:avi`, `type:audio
+//! `type:image size:>1mb`, `in:/mnt/video ext:avi`, `type:audio
 //! ext:!wav`. While one is chosen, a file is a result only if it matches
 //! the filter as well as what was typed.
 //!
@@ -81,9 +81,14 @@ pub fn tidy(filters: Vec<Filter>) -> Vec<Filter> {
     out
 }
 
-/// The form of the file. Another number: written by a version that this
+/// The form of the file. A higher number: written by a version that this
 /// one does not understand.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
+/// The form in which what is in a folder was asked for with `folder:` and
+/// its path, which is `in:` now (see [`query::folder_paths_to_in`]). Such a
+/// file is read as it was meant, and written in the form of today when the
+/// filters are next changed.
+const FORMAT_BEFORE_IN: u32 = 1;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Stored {
@@ -108,6 +113,14 @@ pub fn load(file: &Path) -> Vec<Filter> {
     };
     match serde_json::from_slice::<Stored>(&bytes) {
         Ok(stored) if stored.format == FORMAT => tidy(stored.filters),
+        Ok(mut stored) if stored.format == FORMAT_BEFORE_IN => {
+            for filter in &mut stored.filters {
+                if let Some(now) = query::folder_paths_to_in(&filter.search) {
+                    filter.search = now;
+                }
+            }
+            tidy(stored.filters)
+        }
         not_understood => {
             match not_understood {
                 Ok(stored) => log::warn!(
@@ -200,9 +213,10 @@ mod tests {
         assert!(problems[0].contains("spaceship"), "{problems:?}");
         // Files in a folder, kinds of files, and all but some of them.
         for search in [
-            "folder:/mnt/video ext:avi",
-            r"folder:C:\Videos;D:\Films type:video",
-            "folder:~/Music;~/Videos;!~/Videos/tmp type:audio;video",
+            "in:/mnt/video ext:avi",
+            r"in:C:\Videos;D:\Films type:video",
+            "in:~/Music;~/Videos;!~/Videos/tmp type:audio;video",
+            "in:video;films ext:avi",
             "type:audio ext:!wav",
             "type:audio AND NOT ext:wav OR ext:flac",
         ] {
@@ -213,7 +227,41 @@ mod tests {
         // are what was meant, and how to ask for them is said.
         let problems = Filter::new("Films", "folder:video ext:avi").problems();
         assert_eq!(problems.len(), 1);
-        assert!(problems[0].contains("write its path"), "{problems:?}");
+        assert!(problems[0].ends_with("instead: in:video"), "{problems:?}");
+    }
+
+    #[test]
+    fn filters_of_before_look_in_the_folders_they_looked_in() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("filters.json");
+        // As they were written when `folder:` with a path said where to
+        // look, and with a name which folders to list.
+        let before = r#"{"format":1,"filters":[
+            {"name":"Films","search":"folder:/mnt/video ext:avi;mkv"},
+            {"name":"Mine","search":"folder:~/Music;~/Videos;!~/Videos/tmp"},
+            {"name":"Sources","search":"folder:src"},
+            {"name":"Folders","search":"folder:"}]}"#;
+        std::fs::write(&file, before).unwrap();
+        let filters = load(&file);
+        assert_eq!(
+            filters,
+            [
+                Filter::new("Films", "in:/mnt/video ext:avi;mkv"),
+                Filter::new("Mine", "in:~/Music;~/Videos;!~/Videos/tmp"),
+                Filter::new("Sources", "folder:src"),
+                Filter::new("Folders", "folder:"),
+            ]
+        );
+        for filter in &filters {
+            assert_eq!(filter.problems(), Vec::<String>::new(), "{}", filter.name);
+        }
+        // The file is left as it was until the filters are changed, and
+        // what is written then is not taken for the old form again.
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        let mut mine = filters.clone();
+        mine.push(Filter::new("Paths", "folder:/mnt/video"));
+        save(&file, &mine).unwrap();
+        assert_eq!(load(&file), mine);
     }
 
     #[test]
@@ -253,14 +301,14 @@ mod tests {
         assert!(folder.path().join("filters.json.bad").exists());
 
         // So is one of a later version.
-        std::fs::write(&file, r#"{"format":2,"filters":[{"name":"X"}]}"#).unwrap();
+        std::fs::write(&file, r#"{"format":3,"filters":[{"name":"X"}]}"#).unwrap();
         assert_eq!(load(&file), standard());
         assert!(!file.exists());
 
         // A filter may lack its search, and a list may hold oddities.
         std::fs::write(
             &file,
-            r#"{"format":1,"filters":[{"name":" Odd "},{"name":"","search":"x"}]}"#,
+            r#"{"format":2,"filters":[{"name":" Odd "},{"name":"","search":"x"}]}"#,
         )
         .unwrap();
         assert_eq!(load(&file), [Filter::new("Odd", "")]);

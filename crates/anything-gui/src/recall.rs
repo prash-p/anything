@@ -88,9 +88,13 @@ impl Search {
     }
 }
 
-/// The form of the file. Another number: written by a version that this
+/// The form of the file. A higher number: written by a version that this
 /// one does not understand.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
+/// The form in which what is in a folder was asked for with `folder:` and
+/// its path, which is `in:` now. Such searches are read as they were meant
+/// (see [`anything_core::query::folder_paths_to_in`]).
+const FORMAT_BEFORE_IN: u32 = 1;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Stored {
@@ -126,6 +130,16 @@ impl Searches {
         let stored = match std::fs::read(file) {
             Ok(bytes) => match serde_json::from_slice::<Stored>(&bytes) {
                 Ok(stored) if stored.format == FORMAT => stored,
+                Ok(mut stored) if stored.format == FORMAT_BEFORE_IN => {
+                    // A regular expression is nothing but itself.
+                    let searches = stored.saved.iter_mut().chain(&mut stored.recent);
+                    for search in searches.filter(|search| !search.regex) {
+                        if let Some(now) = anything_core::query::folder_paths_to_in(&search.text) {
+                            search.text = now;
+                        }
+                    }
+                    stored
+                }
                 not_understood => {
                     match not_understood {
                         Ok(stored) => log::warn!(
@@ -909,6 +923,32 @@ mod tests {
         assert_eq!(texts(by_hand.recent()), ["b", "c"]);
     }
 
+    #[test]
+    fn searches_of_before_look_in_the_folders_they_looked_in() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("searches.json");
+        // Kept when `folder:` with a path said where to look.
+        std::fs::write(
+            &file,
+            r#"{"format":1,"saved":[{"text":"holiday folder:/mnt/video ext:avi"}],
+                "recent":[{"text":"folder:~/Music;!~/Music/tmp"},{"text":"folder:src"},
+                          {"text":"folder:/mnt/video","regex":true}]}"#,
+        )
+        .unwrap();
+        let mut searches = Searches::load(&file);
+        assert_eq!(texts(searches.saved()), ["holiday in:/mnt/video ext:avi"]);
+        assert_eq!(
+            texts(searches.recent()),
+            ["in:~/Music;!~/Music/tmp", "folder:src", "folder:/mnt/video"]
+        );
+        // Written in the form of today, they are what they are.
+        searches.remember(search("folder:/mnt/video"), true);
+        let again = Searches::load(&file);
+        assert_eq!(texts(again.saved()), texts(searches.saved()));
+        assert_eq!(again.recent()[0].text, "folder:/mnt/video");
+        assert!(!again.recent()[0].regex);
+    }
+
     /// One frame in which these keys were pressed, as the window has it:
     /// the list sees the keys first. Returns what was chosen, and the keys
     /// that were left for the search box.
@@ -1218,7 +1258,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&aside).unwrap(), broken);
 
         // Written by a later version, in a form this one does not know.
-        let later = r#"{"format":2,"saved":[{"text":"kept","scope":"photos"}]}"#;
+        let later = r#"{"format":3,"saved":[{"text":"kept","scope":"photos"}]}"#;
         std::fs::write(&file, later).unwrap();
         let searches = Searches::load(&file);
         assert!(searches.saved().is_empty());

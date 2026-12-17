@@ -607,7 +607,10 @@ fn name_terms(query: &Query, options: &SearchOptions) -> Vec<String> {
             } else {
                 *scope
             };
-            if scope != Scope::Content && !text.is_empty() && !terms.contains(text) {
+            // Not what names a folder further up (`in:video`), either:
+            // it is not looked for in the name of the result.
+            let in_name = !matches!(scope, Scope::Content | Scope::Folder);
+            if in_name && !text.is_empty() && !terms.contains(text) {
                 terms.push(text.clone());
             }
         }
@@ -1123,33 +1126,38 @@ mod tests {
         // "quarterly" is in the text of three files, all of them in Work;
         // "report" is in names and texts all over.
         let work = ["Report Final.docx", "meeting.txt", "report-draft.docx"];
-        assert_eq!(found("quarterly folder:/r/Work", ""), work);
-        assert_eq!(found("quarterly", "folder:/r/Work"), work);
-        assert_eq!(found("quarterly folder:work/", ""), work);
-        assert_eq!(found("quarterly", "folder:!/r/Work"), Vec::<String>::new());
+        assert_eq!(found("quarterly in:/r/Work", ""), work);
+        assert_eq!(found("quarterly", "in:/r/Work"), work);
+        assert_eq!(found("quarterly in:work/", ""), work);
+        // By the folder's name alone, in what is typed and in a filter.
+        assert_eq!(found("quarterly in:work", ""), work);
+        assert_eq!(found("quarterly in:wor", ""), work);
+        assert_eq!(found("quarterly", "in:work"), work);
+        assert_eq!(found("quarterly", "in:!work"), Vec::<String>::new());
+        assert_eq!(found("quarterly in:photos;taxes", ""), Vec::<String>::new());
         assert_eq!(
-            found("quarterly NOT folder:/r/Work", ""),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            found("report", "folder:/r/Taxes;/r/Photos"),
+            found("report in:photos;taxes", ""),
             ["notes.txt", "report.png"]
         );
         assert_eq!(
-            found("report folder:/r;!/r/Work;!/r/Photos", ""),
-            ["notes.txt"]
+            found("report", "in:taxes | ext:png"),
+            ["notes.txt", "report.png"]
         );
+        assert_eq!(found("quarterly", "in:!/r/Work"), Vec::<String>::new());
+        assert_eq!(found("quarterly NOT in:/r/Work", ""), Vec::<String>::new());
         assert_eq!(
-            found("report", "ext:txt | folder:/r/Photos"),
+            found("report", "in:/r/Taxes;/r/Photos"),
+            ["notes.txt", "report.png"]
+        );
+        assert_eq!(found("report in:/r;!/r/Work;!/r/Photos", ""), ["notes.txt"]);
+        assert_eq!(
+            found("report", "ext:txt | in:/r/Photos"),
             ["notes.txt", "report.png"]
         );
         // Without a search, a folder lists what is in it.
+        assert_eq!(found("", "in:/r/Photos"), ["IMG_0001.jpg", "report.png"]);
         assert_eq!(
-            found("", "folder:/r/Photos"),
-            ["IMG_0001.jpg", "report.png"]
-        );
-        assert_eq!(
-            found("", "folder:/r/Work ext:txt;xlsx"),
+            found("", "in:/r/Work ext:txt;xlsx"),
             ["Budget.xlsx", "meeting.txt"]
         );
         // Kinds of files, several of them and all but some.
@@ -1186,25 +1194,48 @@ mod tests {
             assert!(results.hits.is_empty(), "{text} / {filter}");
             assert_eq!(results.warnings.len(), 1, "{text} / {filter}");
             assert!(
-                results.warnings[0].contains("write its path"),
+                results.warnings[0].contains("\u{201c}in:\u{201d} instead"),
                 "{:?}",
                 results.warnings
             );
         }
-        // Which is what finds them.
-        let results = run("folder:work/ ext:docx", "");
-        assert_eq!(results.hits.len(), 2);
-        assert!(results.warnings.is_empty());
+        // Which is what finds them, by the folder's name or by its path.
+        for inside in [
+            "in:work ext:docx",
+            "in:work/ ext:docx",
+            "in:/r/Work ext:docx",
+        ] {
+            let results = run(inside, "");
+            assert_eq!(results.hits.len(), 2, "{inside}");
+            assert!(results.warnings.is_empty(), "{inside}");
+        }
         // A path after a space is one thing to put right, not two.
-        let results = run("folder: /r/Work ext:docx", "");
+        let results = run("in: /r/Work ext:docx", "");
         assert_eq!(results.warnings.len(), 1, "{:?}", results.warnings);
-        assert!(results.warnings[0].ends_with("folder:/r/Work"));
+        assert!(results.warnings[0].ends_with("in:/r/Work"));
+        // What `folder:` with a path meant once is said where it is used
+        // so: under a filter that is such a path, too.
+        for (text, filter) in [("report folder:/r/Work", ""), ("report", "folder:/r/Work")] {
+            let results = run(text, filter);
+            assert_eq!(results.warnings.len(), 1, "{text} / {filter}");
+            assert!(
+                results.warnings[0].ends_with("instead: in:/r/Work"),
+                "{:?}",
+                results.warnings
+            );
+        }
         // A folder that is not there is said to be missing, once.
-        let results = run("report", "folder:/r/Wrok");
+        let results = run("report", "in:/r/Wrok");
         assert!(results.hits.is_empty());
         assert_eq!(
             results.warnings,
             ["There is no folder \u{201c}/r/Wrok\u{201d} in the index."]
+        );
+        let results = run("report", "in:wrok");
+        assert!(results.hits.is_empty());
+        assert_eq!(
+            results.warnings,
+            ["There is no folder named like \u{201c}wrok\u{201d} in the index."]
         );
     }
 
@@ -1221,8 +1252,21 @@ mod tests {
             (names, results.corrections.len())
         };
         assert_eq!(
-            run("reprot folder:/r/Taxes;/r/Photos"),
+            run("reprot in:/r/Taxes;/r/Photos"),
             (vec!["notes.txt".to_string(), "report.png".to_string()], 1)
+        );
+        assert_eq!(
+            run("reprot in:taxes;photos"),
+            (vec!["notes.txt".to_string(), "report.png".to_string()], 1)
+        );
+        // The name of the folder to look in may be the misspelt word.
+        assert_eq!(run("report in:phtoos"), (vec!["report.png".to_string()], 1));
+        assert_eq!(
+            run("in:phtoos"),
+            (
+                vec!["IMG_0001.jpg".to_string(), "report.png".to_string()],
+                1
+            )
         );
         // The name of a folder stays the name of a folder.
         assert_eq!(run("folder:phtoos"), (vec!["Photos".to_string()], 1));

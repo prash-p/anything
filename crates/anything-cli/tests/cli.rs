@@ -783,36 +783,50 @@ fn a_folder_and_kinds_of_files_narrow_a_search_down() {
     // `nested`; "walrus" is in one that is two folders further in.
     assert_eq!(sandbox.names(&["marmalade"]).len(), 4);
     assert_eq!(
-        sandbox
-            .names(&["marmalade", &format!("folder:{docs}")])
-            .len(),
+        sandbox.names(&["marmalade", &format!("in:{docs}")]).len(),
         4
     );
     assert_eq!(
-        sandbox.names(&["marmalade", &format!("folder:{nested}")]),
+        sandbox.names(&["marmalade", &format!("in:{nested}")]),
+        Vec::<String>::new()
+    );
+    assert_eq!(sandbox.names(&[&format!("walrus in:\"{nested}\"")]), notes);
+    assert_eq!(sandbox.names(&["walrus", "in:deeper/"]), notes);
+    // By the name of the folder, or a part of it; and by the name of a
+    // folder that it is in, further up.
+    assert_eq!(sandbox.names(&["walrus", "in:deeper"]), notes);
+    assert_eq!(sandbox.names(&["walrus", "in:deep"]), notes);
+    assert_eq!(sandbox.names(&["walrus", "in:nested"]), notes);
+    assert_eq!(
+        sandbox.names(&["marmalade", "in:nested"]),
         Vec::<String>::new()
     );
     assert_eq!(
-        sandbox.names(&[&format!("walrus folder:\"{nested}\"")]),
-        notes
+        sandbox.names(&["in:nested"]),
+        ["Meeting Notes 2024.txt", "deeper"]
     );
-    assert_eq!(sandbox.names(&["walrus", "folder:deeper/"]), notes);
-    assert_eq!(sandbox.names(&["walrus", "folder:nested/deeper"]), notes);
+    // `folder:` lists folders, whatever comes after it.
+    assert_eq!(sandbox.names(&["folder:nest"]), ["nested"]);
     assert_eq!(
-        sandbox.names(&["walrus", &format!("folder:!{nested}")]),
+        sandbox.names(&[&format!("folder:{nested}")]),
+        ["deeper", "nested"]
+    );
+    assert_eq!(sandbox.names(&["walrus", "in:nested/deeper"]), notes);
+    assert_eq!(
+        sandbox.names(&["walrus", &format!("in:!{nested}")]),
         Vec::<String>::new()
     );
     // What is in a folder, with nothing else asked for.
     assert_eq!(
-        sandbox.names(&[&format!("folder:{nested}")]),
+        sandbox.names(&[&format!("in:{nested}")]),
         ["Meeting Notes 2024.txt", "deeper"]
     );
     // Several folders, and a folder without one that is in it.
-    let both = format!("folder:{nested};{docs} ext:txt;pdf");
+    let both = format!("in:{nested};{docs} ext:txt;pdf");
     assert!(sandbox.names(&["marmalade | walrus", &both]).len() == 2);
     assert_eq!(
         sandbox.names(&[
-            &format!("folder:{docs};!{nested}"),
+            &format!("in:{docs};!{nested}"),
             "ext:txt",
             "walrus | sixteenle"
         ]),
@@ -847,7 +861,7 @@ fn a_folder_and_kinds_of_files_narrow_a_search_down() {
         "filters",
         "add",
         "Deep",
-        &format!("folder:{nested}"),
+        &format!("in:{nested}"),
         "type:text",
     ]);
     assert_eq!(sandbox.names(&["--filter", "deep"]), notes);
@@ -862,11 +876,16 @@ fn a_folder_and_kinds_of_files_narrow_a_search_down() {
     let odd = sandbox.run(&["filters", "add", "Films", "folder:nested ext:txt"]);
     assert!(odd.status.success());
     let said = String::from_utf8_lossy(&odd.stderr);
-    assert!(said.contains("write its path"), "{said}");
+    assert!(said.contains("instead: in:nested"), "{said}");
     let odd = sandbox.run(&["search", "folder:nested", "ext:txt"]);
     assert_eq!(odd.status.code(), Some(1));
     let said = String::from_utf8_lossy(&odd.stderr);
-    assert!(said.contains("write its path"), "{said}");
+    assert!(said.contains("instead: in:nested"), "{said}");
+    // A folder of no such name is said to be missing.
+    let none = sandbox.run(&["search", "walrus", "in:nowhere"]);
+    assert_eq!(none.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&none.stderr);
+    assert!(said.contains("no folder named like"), "{said}");
 }
 
 #[test]
@@ -901,7 +920,9 @@ fn extract_and_syntax() {
     let syntax = sandbox.ok(&["syntax"]);
     for part in [
         "ext:pdf",
-        "folder:/mnt/video",
+        "folder:src",
+        "in:video",
+        "in:/mnt/video",
         "type:audio;video",
         "ext:!wav",
         "NOT draft",

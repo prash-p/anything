@@ -25,7 +25,7 @@
 //!   `Budget 2026.xlsx`, as it finds the word in a document's text).
 //! * Alternatives (`a | b`) are satisfied by any one of them, whatever its
 //!   kind: `report | *.jpg` lists the reports and the pictures.
-//! * `folder:/mnt/video` lets through what is in that folder: what the
+//! * `in:/mnt/video` lets through what is in that folder: what the
 //!   folder holds and what the folders inside it hold, not the folder
 //!   itself. The path is compared folder name by folder name, so
 //!   `/mnt/video2` is another folder. A path that begins with a separator
@@ -33,6 +33,12 @@
 //!   `video/`) is the end of a folder's path, wherever the folder is. `~`
 //!   is the home folder, and `*` and `?` stand for characters of one
 //!   folder name.
+//! * `in:video`, with a name and no path, lets through what is in any
+//!   folder whose name matches as a file's name would match the word:
+//!   `Video`, `Videos` and `Old videos` alike, wherever they are. These are
+//!   the folders that `folder:video` lists, and those above the indexed
+//!   folders as well (`in:documents` for what was indexed as
+//!   `/home/ann/Documents`).
 //!
 //! ### Ranking
 //!
@@ -53,7 +59,7 @@ use rayon::prelude::*;
 
 use crate::filetypes::Category;
 use crate::query::{Atom, AtomKind, Query, Range, Scope, SearchMode, SearchOptions};
-use crate::table::{DirRec, FileTable};
+use crate::table::{DirRec, FileTable, NO_ENTRY};
 use crate::text::{fold, is_word_char};
 use crate::textmatch::TokenGlob;
 
@@ -379,6 +385,8 @@ impl EntryExpr {
             .atoms()
             .filter(|a| !a.negated)
             .filter(|a| match &a.kind {
+                // A term for the name of a folder further up (`in:video`)
+                // is none of them: it is no word of the name.
                 AtomKind::Text { scope, .. } => {
                     matches!(resolve(*scope), Scope::Any | Scope::Name)
                 }
@@ -786,11 +794,15 @@ fn compile_atom<'t>(
                 // content hits whose *name* contains the term.
                 scope = Scope::Name;
             }
-            if scope != Scope::Content && scope != Scope::Path && text.chars().any(is_separator) {
+            if matches!(scope, Scope::Any | Scope::Name) && text.chars().any(is_separator) {
                 scope = Scope::Path;
             }
             match scope {
                 Scope::Content => Pred::Never,
+                Scope::Folder => {
+                    let named = Pred::Name(NameNeedle::new(text, options));
+                    in_folders_named(&named, text, atom.negated, table, warnings)
+                }
                 Scope::Path => {
                     let mut needle = NameNeedle::new(&normalise_separators(text), options);
                     needle.compute_dir_hits(table);
@@ -810,13 +822,19 @@ fn compile_atom<'t>(
             if scope == Scope::Content {
                 return Pred::Never;
             }
-            if let (Some(ext), false) = (simple_extension_glob(pattern), options.match_case) {
+            let of_folders = scope == Scope::Folder;
+            if let (Some(ext), false, false) = (
+                simple_extension_glob(pattern),
+                options.match_case,
+                of_folders,
+            ) {
                 return match table.lookup_ext(&ext.to_lowercase()) {
                     Some(id) => Pred::Ext(vec![id]),
                     None => Pred::Never,
                 };
             }
-            let full_path = scope == Scope::Path || pattern.chars().any(is_separator);
+            let full_path =
+                !of_folders && (scope == Scope::Path || pattern.chars().any(is_separator));
             let exact = options.match_case;
             let source = if exact {
                 pattern.clone()
@@ -834,12 +852,19 @@ fn compile_atom<'t>(
                 TokenGlob::new(pattern, exact)
             };
             match regex::bytes::Regex::new(&glob_to_regex(&source)) {
-                Ok(regex) => Pred::Glob {
-                    regex,
-                    exact,
-                    full_path,
-                    words,
-                },
+                Ok(regex) => {
+                    let named = Pred::Glob {
+                        regex,
+                        exact,
+                        full_path,
+                        words,
+                    };
+                    if of_folders {
+                        in_folders_named(&named, pattern, atom.negated, table, warnings)
+                    } else {
+                        named
+                    }
+                }
                 Err(e) => {
                     warnings.push(format!("Invalid wildcard pattern: {e}"));
                     Pred::Never
@@ -856,10 +881,17 @@ fn compile_atom<'t>(
                 .size_limit(8 << 20)
                 .build()
             {
-                Ok(regex) => Pred::Regex {
-                    regex,
-                    full_path: scope == Scope::Path,
-                },
+                Ok(regex) => {
+                    let named = Pred::Regex {
+                        regex,
+                        full_path: scope == Scope::Path,
+                    };
+                    if scope == Scope::Folder {
+                        in_folders_named(&named, pattern, atom.negated, table, warnings)
+                    } else {
+                        named
+                    }
+                }
                 Err(e) => {
                     warnings.push(format!(
                         "Invalid regular expression: {}",
@@ -950,7 +982,106 @@ fn compile_atom<'t>(
     }
 }
 
-/// The home folder of whoever searches, for `folder:~/Music`.
+/// Does `named`, a term for the name of a file or folder, match `name`?
+/// `key` is the name folded, as the table keeps it for its entries.
+fn matches_name(named: &Pred, name: &str, key: &[u8]) -> bool {
+    match named {
+        Pred::Name(needle) => {
+            let hay = if needle.folded { key } else { name.as_bytes() };
+            needle
+                .finder
+                .find_iter(hay)
+                .any(|pos| needle.at(hay, pos).is_some())
+        }
+        Pred::Glob {
+            regex,
+            exact,
+            words,
+            ..
+        } => {
+            let hay = if *exact { name.as_bytes() } else { key };
+            regex.is_match(hay)
+                || without_extension(hay).is_some_and(|stem| regex.is_match(stem))
+                || words
+                    .as_ref()
+                    .is_some_and(|words| words.matches_word_of(name))
+        }
+        Pred::Regex { regex, .. } => regex.is_match(name),
+        _ => false,
+    }
+}
+
+/// What is in a folder whose name `named` matches (`in:video`): for every
+/// directory of the table, is it such a folder, or in one?
+///
+/// A folder of the index is asked by the name of its entry. The folders
+/// that were chosen to be indexed have no entry, and are in folders that
+/// are not in the index at all: of their paths every name is asked, so
+/// that `in:documents` finds what was indexed as `/home/ann/Documents`.
+///
+/// `typed` is what was written after `in:`, for saying that there is no
+/// such folder: a name that matches none looks like a folder that holds
+/// nothing of the kind, as a path does that is not in the index.
+fn in_folders_named(
+    named: &Pred,
+    typed: &str,
+    negated: bool,
+    table: &FileTable,
+    warnings: &mut Vec<String>,
+) -> Pred {
+    const UNKNOWN: u8 = 2;
+    let dirs = table.dirs();
+    // The folder itself, by its own name.
+    let mut inside: Vec<u8> = dirs
+        .par_iter()
+        .map(|dir| {
+            if dir.deleted {
+                return 0;
+            }
+            if dir.entry != NO_ENTRY {
+                let entry = dir.entry;
+                let own = matches_name(named, table.name(entry), table.key(entry));
+                return if own { 1 } else { UNKNOWN };
+            }
+            // Not the drive (`C:`), which is no folder's name.
+            let own = dir
+                .path
+                .split(['/', MAIN_SEPARATOR])
+                .filter(|name| !name.is_empty() && !name.ends_with(':'))
+                .any(|name| matches_name(named, name, fold(name).as_bytes()));
+            u8::from(own)
+        })
+        .collect();
+    // And by the folders it is in, up to one that is known.
+    let mut chain = Vec::new();
+    for at in 0..dirs.len() {
+        let mut dir = at;
+        while inside[dir] == UNKNOWN {
+            chain.push(dir);
+            let parent = table.parent(dirs[dir].entry) as usize;
+            // A folder is never in itself; were the table to say so, it
+            // would be in nothing.
+            if parent == dir || chain.len() > dirs.len() {
+                inside[dir] = 0;
+                break;
+            }
+            dir = parent;
+        }
+        let known = inside[dir];
+        for dir in chain.drain(..) {
+            inside[dir] = known;
+        }
+    }
+    let inside: Vec<bool> = inside.into_iter().map(|is| is == 1).collect();
+    if !negated && !inside.contains(&true) {
+        warnings.push(format!(
+            "There is no folder named like \u{201c}{typed}\u{201d} in the index."
+        ));
+    }
+    Pred::In(inside)
+}
+
+/// The home folder of whoever searches, for `in:~/Music`.
 fn home_folder() -> Option<String> {
     let dirs = directories::BaseDirs::new()?;
     Some(dirs.home_dir().to_str()?.to_string())
@@ -1439,22 +1570,22 @@ mod tests {
         // What the folder holds, and what the folders inside it hold: not
         // the folder of the same name elsewhere, nor one whose name goes on.
         assert_eq!(
-            sorted(search(&t, "folder:/r/Video ext:avi")),
+            sorted(search(&t, "in:/r/Video ext:avi")),
             ["a.avi", "b.avi", "f.avi"]
         );
         // Not the folder itself.
         assert_eq!(
-            sorted(search(&t, "folder:/r/Video")),
+            sorted(search(&t, "in:/r/Video")),
             ["a.avi", "b.avi", "clips", "f.avi", "tmp"]
         );
         // However the path is written.
         for same in [
-            "folder:/r/Video/",
-            r"folder:\r\Video",
-            "folder:/r//Video",
-            "folder:/r/./Video",
-            "folder:/R/VIDEO",
-            r#"folder:"/r/Video""#,
+            "in:/r/Video/",
+            r"in:\r\Video",
+            "in:/r//Video",
+            "in:/r/./Video",
+            "in:/R/VIDEO",
+            r#"in:"/r/Video""#,
         ] {
             assert_eq!(
                 sorted(search(&t, &format!("{same} ext:avi"))),
@@ -1463,13 +1594,13 @@ mod tests {
             );
         }
         // A part of a name is not the folder.
-        assert_eq!(search(&t, "folder:/r/Vide ext:avi"), Vec::<String>::new());
-        assert_eq!(search(&t, "folder:/Video ext:avi"), Vec::<String>::new());
+        assert_eq!(search(&t, "in:/r/Vide ext:avi"), Vec::<String>::new());
+        assert_eq!(search(&t, "in:/Video ext:avi"), Vec::<String>::new());
         // With what else is searched for.
-        assert_eq!(search(&t, "folder:/r/Video clips"), ["clips"]);
-        assert_eq!(sorted(search(&t, "folder:/r/Video b")), ["b.avi"]);
+        assert_eq!(search(&t, "in:/r/Video clips"), ["clips"]);
+        assert_eq!(sorted(search(&t, "in:/r/Video b")), ["b.avi"]);
         // The folder everything is in.
-        for all in ["folder:/r", "folder:/"] {
+        for all in ["in:/r", "in:/"] {
             assert_eq!(search(&t, &format!("{all} ext:avi")).len(), 5, "{all}");
         }
         // Upper and lower case, when they are to be matched exactly.
@@ -1478,10 +1609,10 @@ mod tests {
             ..names_mode()
         };
         assert_eq!(
-            search_with(&t, "folder:/r/video ext:avi", exact),
+            search_with(&t, "in:/r/video ext:avi", exact),
             Vec::<String>::new()
         );
-        assert_eq!(search_with(&t, "folder:/r/Video ext:avi", exact).len(), 3);
+        assert_eq!(search_with(&t, "in:/r/Video ext:avi", exact).len(), 3);
     }
 
     #[test]
@@ -1489,23 +1620,23 @@ mod tests {
         let t = media();
         // The end of a path: every folder named so.
         assert_eq!(
-            sorted(search(&t, "folder:video/ ext:avi")),
+            sorted(search(&t, "in:video/ ext:avi")),
             ["a.avi", "b.avi", "e.avi", "f.avi"]
         );
-        assert_eq!(search(&t, "folder:music/video ext:avi"), ["e.avi"]);
-        assert_eq!(search(&t, "folder:video/tmp ext:avi"), ["f.avi"]);
-        assert_eq!(search(&t, "folder:ideo/ ext:avi"), Vec::<String>::new());
-        assert_eq!(search(&t, "folder:./ ext:avi"), Vec::<String>::new());
+        assert_eq!(search(&t, "in:music/video ext:avi"), ["e.avi"]);
+        assert_eq!(search(&t, "in:video/tmp ext:avi"), ["f.avi"]);
+        assert_eq!(search(&t, "in:ideo/ ext:avi"), Vec::<String>::new());
+        assert_eq!(search(&t, "in:./ ext:avi"), Vec::<String>::new());
         // Wildcards stand for characters of one folder name.
         assert_eq!(
-            sorted(search(&t, "folder:/r/Vid* ext:avi")),
+            sorted(search(&t, "in:/r/Vid* ext:avi")),
             ["a.avi", "b.avi", "c.avi", "f.avi"]
         );
-        assert_eq!(search(&t, "folder:/r/Video? ext:avi"), ["c.avi"]);
-        assert_eq!(search(&t, "folder:/*/tmp ext:avi"), Vec::<String>::new());
-        assert_eq!(search(&t, "folder:/r/*/tmp ext:avi"), ["f.avi"]);
+        assert_eq!(search(&t, "in:/r/Video? ext:avi"), ["c.avi"]);
+        assert_eq!(search(&t, "in:/*/tmp ext:avi"), Vec::<String>::new());
+        assert_eq!(search(&t, "in:/r/*/tmp ext:avi"), ["f.avi"]);
         assert_eq!(
-            sorted(search(&t, "folder:*/video ext:avi")),
+            sorted(search(&t, "in:*/video ext:avi")),
             ["a.avi", "b.avi", "e.avi", "f.avi"]
         );
     }
@@ -1514,37 +1645,37 @@ mod tests {
     fn several_folders_and_folders_left_out() {
         let t = media();
         assert_eq!(
-            sorted(search(&t, "folder:/r/Video2;/r/Music file:")),
+            sorted(search(&t, "in:/r/Video2;/r/Music file:")),
             ["c.avi", "d.mp3", "e.avi"]
         );
         assert_eq!(
-            sorted(search(&t, "folder:/r/Video;!/r/Video/tmp ext:avi")),
+            sorted(search(&t, "in:/r/Video;!/r/Video/tmp ext:avi")),
             ["a.avi", "b.avi"]
         );
         assert_eq!(
-            sorted(search(&t, "folder:!/r/Video ext:avi")),
+            sorted(search(&t, "in:!/r/Video ext:avi")),
             ["c.avi", "e.avi"]
         );
         assert_eq!(
-            sorted(search(&t, "-folder:/r/Video ext:avi")),
+            sorted(search(&t, "-in:/r/Video ext:avi")),
             ["c.avi", "e.avi"]
         );
         assert_eq!(
-            sorted(search(&t, "ext:avi NOT folder:/r/Video;/r/Video2")),
+            sorted(search(&t, "ext:avi NOT in:/r/Video;/r/Video2")),
             ["e.avi"]
         );
         assert_eq!(
-            sorted(search(&t, "folder:!tmp/;!clips/ ext:avi")),
+            sorted(search(&t, "in:!tmp/;!clips/ ext:avi")),
             ["a.avi", "c.avi", "e.avi"]
         );
         // As alternatives.
         assert_eq!(
-            sorted(search(&t, "folder:/r/Video2 | folder:/r/Music/Video | mp3")),
+            sorted(search(&t, "in:/r/Video2 | in:/r/Music/Video | mp3")),
             ["c.avi", "d.mp3", "e.avi"]
         );
         // A folder that is not there holds nothing, and leaves nothing out.
-        assert_eq!(search(&t, "folder:/r/Films"), Vec::<String>::new());
-        assert_eq!(search(&t, "folder:!/r/Films ext:avi").len(), 5);
+        assert_eq!(search(&t, "in:/r/Films"), Vec::<String>::new());
+        assert_eq!(search(&t, "in:!/r/Films ext:avi").len(), 5);
     }
 
     #[test]
@@ -1555,37 +1686,33 @@ mod tests {
             EntryExpr::compile(&query, &names_mode(), &t, Side::Names, NOW_NS).warnings
         };
         assert_eq!(
-            warnings("folder:/r/Films ext:avi"),
+            warnings("in:/r/Films ext:avi"),
             ["There is no folder \u{201c}/r/Films\u{201d} in the index."]
         );
         // Each that is missing, as it was written.
         assert_eq!(
-            warnings("folder:/r/Video;/r/Vidoe;films/;~/nowhere/at/all"),
+            warnings("in:/r/Video;/r/Vidoe;films/;~/nowhere/at/all"),
             [
                 "There is no folder \u{201c}/r/Vidoe\u{201d} in the index.",
                 "There is no folder \u{201c}films/\u{201d} in the index.",
                 "There is no folder \u{201c}~/nowhere/at/all\u{201d} in the index.",
             ]
         );
-        assert_eq!(warnings("folder:./").len(), 1);
+        assert_eq!(warnings("in:./").len(), 1);
         // Folders that are there, a folder that holds only folders, the
         // folder all of them are in, and one above that.
         for known in [
-            "folder:/r/Video",
-            "folder:/r/Video;music/",
-            "folder:/r/Vid*",
-            "folder:/r/video/TMP",
-            "folder:/r",
-            "folder:/",
+            "in:/r/Video",
+            "in:/r/Video;music/",
+            "in:/r/Vid*",
+            "in:/r/video/TMP",
+            "in:/r",
+            "in:/",
         ] {
             assert_eq!(warnings(known), Vec::<String>::new(), "{known}");
         }
         // Nothing is said about a folder that is to be left out.
-        for left_out in [
-            "folder:!/r/Films",
-            "-folder:/r/Films",
-            "folder:/r;!/r/Films",
-        ] {
+        for left_out in ["in:!/r/Films", "-in:/r/Films", "in:/r;!/r/Films"] {
             assert_eq!(warnings(left_out), Vec::<String>::new(), "{left_out}");
         }
     }
@@ -1629,6 +1756,133 @@ mod tests {
         assert_eq!(sorted(search(&t, "folder:tmp | mp3")), ["d.mp3", "tmp"]);
         // A folder of some name in a folder of another.
         assert_eq!(search(&t, "folder:video music"), ["Video"]);
+    }
+
+    #[test]
+    fn folders_by_their_path_are_folders_all_the_same() {
+        let t = media();
+        // A path after `folder:` is looked for in the folders' own paths,
+        // as a word with a separator is in any path: it lists folders, and
+        // never what is in one.
+        assert_eq!(
+            sorted(search(&t, "folder:/r/Video")),
+            ["Video", "Video2", "clips", "tmp"]
+        );
+        assert_eq!(search(&t, "folder:music/video"), ["Video"]);
+        assert_eq!(sorted(search(&t, "folder:video/")), ["clips", "tmp"]);
+        assert_eq!(search(&t, "folder:/r/Video ext:avi"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn in_a_folder_by_its_name() {
+        let t = media();
+        // What is in the folders that `folder:video` lists: whatever their
+        // names go on with, wherever they are, and however deep in them.
+        assert_eq!(
+            sorted(search(&t, "folder:video")),
+            ["Video", "Video", "Video2"]
+        );
+        assert_eq!(
+            sorted(search(&t, "in:video")),
+            ["a.avi", "b.avi", "c.avi", "clips", "e.avi", "f.avi", "tmp"]
+        );
+        assert_eq!(
+            sorted(search(&t, "in:video ext:avi")),
+            ["a.avi", "b.avi", "c.avi", "e.avi", "f.avi"]
+        );
+        // A part of the name, in any case.
+        assert_eq!(sorted(search(&t, "in:IDEO2")), ["c.avi"]);
+        assert_eq!(sorted(search(&t, "in:usi")), ["Video", "d.mp3", "e.avi"]);
+        assert_eq!(search(&t, "in:clip"), ["b.avi"]);
+        // The folder is not in itself, and a file's name is no folder's.
+        assert_eq!(search(&t, "in:tmp"), ["f.avi"]);
+        assert_eq!(search(&t, "in:avi"), Vec::<String>::new());
+        // With what else is searched for, which is looked for in the names
+        // of what is there and not in that of the folder.
+        assert_eq!(search(&t, "in:video clips"), ["clips"]);
+        assert_eq!(search(&t, "in:video b"), ["b.avi"]);
+        assert_eq!(search(&t, "in:music video"), ["Video"]);
+        assert_eq!(search(&t, "in:video video"), Vec::<String>::new());
+        // Wildcards are for the whole name, or a whole word of it.
+        assert_eq!(sorted(search(&t, "in:vid*2")), ["c.avi"]);
+        assert_eq!(sorted(search(&t, "in:m?sic file:")), ["d.mp3", "e.avi"]);
+        assert_eq!(search(&t, "in:video?"), ["c.avi"]);
+        // Several, and some left out.
+        assert_eq!(sorted(search(&t, "in:clips;tmp")), ["b.avi", "f.avi"]);
+        assert_eq!(
+            sorted(search(&t, "in:video;!tmp;!clips ext:avi")),
+            ["a.avi", "c.avi", "e.avi"]
+        );
+        assert_eq!(sorted(search(&t, "in:!video file:")), ["d.mp3"]);
+        assert_eq!(sorted(search(&t, "-in:video file:")), ["d.mp3"]);
+        assert_eq!(sorted(search(&t, "in:clips | mp3")), ["b.avi", "d.mp3"]);
+        // A name next to a path.
+        assert_eq!(
+            sorted(search(&t, "in:/r/Video2;music file:")),
+            ["c.avi", "d.mp3", "e.avi"]
+        );
+        // Whole words, and upper and lower case, when they are asked for.
+        let whole = SearchOptions {
+            whole_word: true,
+            ..names_mode()
+        };
+        assert_eq!(
+            sorted(search_with(&t, "in:video ext:avi", whole)),
+            ["a.avi", "b.avi", "e.avi", "f.avi"]
+        );
+        let exact = SearchOptions {
+            match_case: true,
+            ..names_mode()
+        };
+        assert_eq!(
+            search_with(&t, "in:video ext:avi", exact),
+            Vec::<String>::new()
+        );
+        assert_eq!(search_with(&t, "in:Video ext:avi", exact).len(), 5);
+    }
+
+    #[test]
+    fn in_a_folder_that_was_chosen_to_be_indexed() {
+        // The folders that were added have no entry of their own, and the
+        // folders above them are not in the index at all.
+        let mut t = FileTable::new();
+        let mut dropped = Vec::new();
+        let file = Meta {
+            is_dir: false,
+            size: 1,
+            mtime: 0,
+            kind: None,
+            online: false,
+        };
+        let documents = t.ensure_root(&sep("/home/ann/Documents"));
+        t.upsert(documents, "letter.txt", file, &mut dropped);
+        let films = t.ensure_root(&sep("/mnt/films"));
+        t.upsert(films, "holiday.avi", file, &mut dropped);
+        assert_eq!(search(&t, "in:documents"), ["letter.txt"]);
+        assert_eq!(search(&t, "in:docu"), ["letter.txt"]);
+        assert_eq!(search(&t, "in:ann"), ["letter.txt"]);
+        assert_eq!(search(&t, "in:films;!mnt"), Vec::<String>::new());
+        assert_eq!(search(&t, "in:!home"), ["holiday.avi"]);
+        assert_eq!(search(&t, "in:letter"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_name_that_is_no_folders_is_said_to_be_missing() {
+        let t = media();
+        let warnings = |q: &str| {
+            let query = parse(q, &names_mode(), NOW);
+            EntryExpr::compile(&query, &names_mode(), &t, Side::Names, NOW_NS).warnings
+        };
+        assert_eq!(
+            warnings("in:films ext:avi"),
+            ["There is no folder named like \u{201c}films\u{201d} in the index."]
+        );
+        // A file of that name is no folder.
+        assert_eq!(warnings("in:avi").len(), 1);
+        assert_eq!(warnings("in:video;films;fil*").len(), 2);
+        for fine in ["in:video", "in:vid*", "in:tmp", "in:!films", "-in:films"] {
+            assert_eq!(warnings(fine), Vec::<String>::new(), "{fine}");
+        }
     }
 
     #[test]
@@ -1869,7 +2123,7 @@ mod tests {
         );
         // So is where a file is.
         assert_eq!(
-            matching("report folder:/r/Work;/r/src;!/r/src/lib"),
+            matching("report in:/r/Work;/r/src;!/r/src/lib"),
             [
                 "Report Final.docx",
                 "report-draft.docx",

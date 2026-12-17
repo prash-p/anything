@@ -1,5 +1,39 @@
 # What changed
 
+## 0.10.0
+
+- **`in:` searches inside folders, and `folder:` only ever lists
+  folders.** Until now `folder:` meant two things: with a name
+  (`folder:video`) the folders named so, and with a path
+  (`folder:/mnt/video`) what is in that folder. Whether there was a `/`
+  in what followed decided which, and there was no way to say "what is in
+  the folders named video" without knowing where they are. Now the two
+  are two words:
+  - `in:video` is what is in a folder of that name, or in a folder inside
+    one — every folder whose name matches, wherever it is. The name is
+    matched like any name: a part of it will do (`in:video` looks in
+    `Video`, `Videos` and `Old videos`), case and accents do not count,
+    `*` and `?` work, and a name that is misspelt is put right when
+    nothing is found otherwise (`in:vidoes`). These are the folders that
+    `folder:video` lists. A name that is no folder's is said to be
+    missing.
+  - `in:/mnt/video`, `in:~/Music`, `in:projects/atlas` and `in:D:\Video`
+    are what `folder:` with a path used to be: one folder, by its path.
+    Lists and exclusions work as before, and names and paths may be mixed:
+    `in:~/Music;videos;!tmp`.
+  - `folder:` with a path now lists folders too: those with that path in
+    their own, as a word with a `/` in it is looked for in any path.
+  - **Filters and saved or recent searches written the old way keep
+    meaning what they meant.** `folder:/mnt/video ext:avi` in
+    `filters.json` or `searches.json` is read as `in:/mnt/video ext:avi`,
+    and written so the next time the file is. Typed the old way,
+    `folder:/mnt/video holiday` or `folder:video ext:avi` gets a note
+    that says what to write instead (`in:/mnt/video`, `in:video`).
+  - `in:` used to be another word for `path:`. `path:` is as it was.
+- **A Type column in the results**, between the folder and the size: the
+  file's extension. A click on its header sorts by it, with the folders
+  first, as `anything-cli search --sort type` always could.
+
 ## 0.9.3
 
 - **A folder named exactly what was searched for could be listed far down,
