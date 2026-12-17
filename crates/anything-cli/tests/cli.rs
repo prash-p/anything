@@ -807,8 +807,10 @@ fn a_folder_and_kinds_of_files_narrow_a_search_down() {
     );
     // `folder:` lists folders, whatever comes after it.
     assert_eq!(sandbox.names(&["folder:nest"]), ["nested"]);
+    // (In quotes: on Windows the path of the test begins with `\\?\`, and
+    // a `?` that is not in quotes is a wildcard, for a whole path.)
     assert_eq!(
-        sandbox.names(&[&format!("folder:{nested}")]),
+        sandbox.names(&[&format!("folder:\"{nested}\"")]),
         ["deeper", "nested"]
     );
     assert_eq!(sandbox.names(&["walrus", "in:nested/deeper"]), notes);
