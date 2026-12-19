@@ -22,7 +22,11 @@ if [ -z "$new" ]; then
 fi
 
 echo "## What is new"
-echo "$new"
+# Not with echo: the echo of some shells (dash, which is sh on the machines
+# that make a release) reads a backslash in what it is given as the start
+# of something else, and the paths of Windows are full of them. `\a` in
+# `scoop\persist\anything` came out as a bell, and `\\?\` as `\?\`.
+printf '%s\n' "$new"
 echo
 cat "$root/packaging/release-notes.md"
 if ! "$root/packaging/windows/sign.sh" --configured; then
