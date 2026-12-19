@@ -477,6 +477,48 @@ impl DataPaths {
         }
     }
 
+    /// The folders the program keeps its own things in — its index, and
+    /// its settings — by every path at which going through `roots` comes
+    /// upon them. These are never indexed (see [`Excluder::new`]).
+    ///
+    /// That is the path the program has for each, and the path from an
+    /// indexed folder to where it really is. The two differ when the
+    /// program came to its folder through a link: Scoop installs it in a
+    /// folder that is a junction, with the portable folder in there a
+    /// junction to one that outlives the versions. A link is not gone
+    /// into, so the folder is never met by the name the program has for
+    /// it; it is met where it is, by a name that was not left out.
+    pub fn own_folders(&self, roots: &[String]) -> Vec<PathBuf> {
+        let mut folders = vec![self.data_dir.clone()];
+        if let Some(dir) = self.config_file.parent() {
+            folders.push(dir.to_path_buf());
+        }
+        // Where they are is compared with where the indexed folder is,
+        // and then spelled the way of that folder, which is how paths in
+        // it are spelled: its own spelling need not be that of the system
+        // (on Windows `canonicalize` puts `\\?\` in front, and writes
+        // short names out).
+        let real: Vec<PathBuf> = folders
+            .iter()
+            .filter_map(|folder| std::fs::canonicalize(folder).ok())
+            .collect();
+        for root in roots {
+            let Ok(real_root) = std::fs::canonicalize(root) else {
+                continue;
+            };
+            for folder in &real {
+                let Ok(below) = folder.strip_prefix(&real_root) else {
+                    continue;
+                };
+                let met = Path::new(root).join(below);
+                if !folders.contains(&met) {
+                    folders.push(met);
+                }
+            }
+        }
+        folders
+    }
+
     pub fn table_file(&self) -> PathBuf {
         self.data_dir.join("files.bin")
     }
@@ -814,6 +856,47 @@ mod tests {
         assert_eq!(paths, DataPaths::in_dir(&folder));
         assert_eq!(paths.config_file, folder.join("config.json"));
         assert_eq!(paths.data_dir, folder.join("data"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn own_folders_are_named_where_they_really_are() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let kept = base.join("drive/persist/anything-data");
+        std::fs::create_dir_all(kept.join("data")).unwrap();
+        std::fs::create_dir_all(base.join("drive/apps")).unwrap();
+        std::fs::create_dir_all(base.join("other")).unwrap();
+        let link = base.join("drive/apps/anything-data");
+        std::os::unix::fs::symlink(&kept, &link).unwrap();
+        let paths = DataPaths::in_dir(&link);
+        let given = vec![link.join("data"), link.clone()];
+        let text = |path: PathBuf| path.to_str().unwrap().to_string();
+
+        // Nothing is indexed, or not the folder they are in.
+        assert_eq!(paths.own_folders(&[]), given);
+        assert_eq!(paths.own_folders(&[text(base.join("other"))]), given);
+        assert_eq!(paths.own_folders(&[text(base.join("nowhere"))]), given);
+        // The folder they are in is.
+        let mut both = given.clone();
+        both.extend([kept.join("data"), kept.clone()]);
+        assert_eq!(paths.own_folders(&[text(base.join("drive"))]), both);
+        // And it is skipped by both names.
+        let all = paths.own_folders(&[text(base.join("drive"))]);
+        let always: Vec<&Path> = all.iter().map(PathBuf::as_path).collect();
+        let ex = Excluder::new(&[], &always);
+        let drive = text(base.join("drive"));
+        assert!(ex.is_path_excluded(&text(kept.join("data")), &drive));
+        assert!(ex.is_path_excluded(&text(kept.clone()), &drive));
+        assert!(ex.is_path_excluded(&text(link.join("data")), &drive));
+        assert!(!ex.is_path_excluded(&text(base.join("drive/persist")), &drive));
+
+        // Folders that are where the program has them are named once.
+        let plain = DataPaths::in_dir(&kept);
+        assert_eq!(
+            plain.own_folders(&[drive]),
+            vec![kept.join("data"), kept.clone()]
+        );
     }
 
     #[test]

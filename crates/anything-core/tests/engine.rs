@@ -1962,3 +1962,98 @@ fn a_drive_that_is_pulled_out_while_it_is_gone_through_keeps_its_index() {
     assert_eq!(status.entries, before.entries);
     assert_eq!(status.files_read, before.files_read);
 }
+
+/// A folder that is the folder `to` under another name: a symbolic link,
+/// or what Windows lets anybody make without asking, a junction.
+fn link_folder(to: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, link).unwrap();
+    #[cfg(windows)]
+    {
+        // The folders of these tests are spelled with `\\?\` in front,
+        // which is not for the command line.
+        let plain = |path: &Path| {
+            let text = path.to_str().unwrap();
+            text.strip_prefix(r"\\?\").unwrap_or(text).to_string()
+        };
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(plain(link))
+            .arg(plain(to))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
+/// The program as Scoop installs it: the folder it is in is a junction to
+/// the folder of its version, and the folder of its settings and index in
+/// there a junction to one that outlives the versions. The program knows
+/// its index by the way it came, and the drive has it where it really is:
+/// there it was indexed like anything else, and saving it was a change to
+/// save it for, without end.
+#[test]
+fn an_index_behind_a_link_is_not_indexed_where_it_really_is() {
+    let env = env();
+    let drive = env.home.parent().unwrap().to_path_buf();
+    let kept = drive.join("persist").join("anything-data");
+    std::fs::create_dir_all(&kept).unwrap();
+    let apps = drive.join("apps");
+    std::fs::create_dir_all(apps.join("0.9.1")).unwrap();
+    link_folder(&apps.join("0.9.1"), &apps.join("current"));
+    link_folder(&kept, &apps.join("0.9.1").join("anything-data"));
+    let paths = DataPaths::in_dir(&apps.join("current").join("anything-data"));
+    let table_written = || {
+        std::fs::metadata(kept.join("data").join("files.bin"))
+            .and_then(|m| m.modified())
+            .ok()
+    };
+
+    let engine = Arc::new(
+        Engine::open(EngineOptions {
+            paths: paths.clone(),
+            ..options(&env, true)
+        })
+        .unwrap(),
+    );
+    engine.add_root(drive.to_str().unwrap()).unwrap();
+    assert!(engine.wait_idle(WAIT));
+    assert_ne!(engine.status().watch, WatchStatus::Off);
+    // The index is not in the index, by either name.
+    assert_eq!(all(&engine, "capacitor"), ["design.md", "main.rs"]);
+    assert!(names(&engine, "files.bin", SearchMode::Names).is_empty());
+    assert!(names(&engine, "config.json", SearchMode::Names).is_empty());
+    let _watch = whole_folder_watch(&engine, &drive);
+
+    // What the program writes for itself is no reason to save the table.
+    let written = table_written().unwrap();
+    std::fs::write(paths.data_dir.join("a-note-to-itself"), "noted").unwrap();
+    std::fs::write(kept.join("a-setting.tmp"), "set").unwrap();
+    let until = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < until {
+        assert!(table_written().is_none_or(|now| now == written));
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!engine.status().busy);
+
+    // A file on the drive is followed as ever, and saved once.
+    std::fs::write(
+        env.docs.join("notes").join("live.txt"),
+        "streaming penguins",
+    )
+    .unwrap();
+    wait_for("the new file to be read", || {
+        all(&engine, "penguins") == ["live.txt"]
+    });
+    assert!(engine.wait_idle(WAIT));
+    wait_for("the table to be saved", || {
+        table_written().is_some_and(|now| now != written)
+    });
+    let written = table_written().unwrap();
+    let until = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < until {
+        assert!(table_written().is_none_or(|now| now == written));
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!engine.status().busy);
+}

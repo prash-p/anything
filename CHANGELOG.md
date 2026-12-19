@@ -1,5 +1,26 @@
 # What changed
 
+## 0.10.1
+
+- **Anything indexed its own index, and wrote it to disk without end**,
+  where the folder of its settings and index is reached through a link
+  and the folder the link leads to is indexed
+  ([#30](https://github.com/prash-p/anything/issues/30)). That is the
+  program as Scoop installs it on Windows, with `C:\` indexed: `current`
+  there is a junction to the folder of the version, and `anything-data`
+  in it a junction to `scoop\persist\anything\anything-data`. Anything
+  left its own folders out by the path it had come by. A link is not gone
+  into, so the folders were never met by that path; they were met in
+  `persist`, where they really are, and indexed like anything else — and
+  every save of the index was a change there to save the index for. The
+  same held for a symbolic link on Linux and macOS. Now the folders are
+  left out where they really are as well.
+  - Whoever put the real folder among the **Excluded folders** to get by
+    can take it off again.
+  - What was indexed of the folder goes the next time the folders are
+    gone through: at the next start, or with `F5` where that is switched
+    off.
+
 ## 0.10.0
 
 - **`in:` searches inside folders, and `folder:` only ever lists
