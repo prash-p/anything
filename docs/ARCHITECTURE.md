@@ -244,7 +244,11 @@ One coordinator thread owns all index changes and is driven by channels.
    the table is saved when it changed. Both matter where the index is
    inside an indexed folder (the program on a removable drive): the one
    watch of Windows and macOS reports the program's own writes there, and
-   every save of the table would be the reason for the next.
+   every save of the table would be the reason for the next. The
+   program's own folders are left out by the path the program has for
+   them and by the path at which an indexed folder holds them
+   (`DataPaths::own_folders`): behind a link, as Scoop installs the
+   program, the two differ, and a link is not gone into.
 
 Whether the contents of a file are read is decided while listing as well,
 and folder by folder: an indexed folder can be one whose files are found

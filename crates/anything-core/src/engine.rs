@@ -2150,16 +2150,10 @@ impl Coordinator {
     fn apply_config(&mut self, asked: bool) {
         let new = self.shared.config.read().clone();
         let old = std::mem::replace(&mut self.config, new.clone());
-        let config_dir = self
-            .shared
-            .paths
-            .config_file
-            .parent()
-            .map(Path::to_path_buf);
-        let mut always: Vec<&Path> = vec![&self.shared.paths.data_dir];
-        if let Some(dir) = &config_dir {
-            always.push(dir);
-        }
+        // The program's own folders, also where they really are: behind
+        // a link they are met under another name than the program's.
+        let own = self.shared.paths.own_folders(&new.roots);
+        let always: Vec<&Path> = own.iter().map(PathBuf::as_path).collect();
         self.excluder = Arc::new(Excluder::for_config(&new, &always));
         self.walk_options = WalkOptions::with_cloud(&new, self.cloud.clone());
 
