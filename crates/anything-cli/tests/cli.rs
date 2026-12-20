@@ -381,6 +381,55 @@ fn misspelt_words_find_their_neighbours() {
 }
 
 #[test]
+fn a_word_is_found_inside_the_words_of_the_text() {
+    let sandbox = Sandbox::new();
+    std::fs::write(
+        sandbox.docs.join("nested/camel.js"),
+        "function getUserName() {\n  return fetchAccountBalance();\n}\n",
+    )
+    .unwrap();
+    sandbox.index();
+
+    // No word begins with "accountbalance"; one ends with it. The line is
+    // shown as for any match.
+    let output = sandbox.run(&["search", "--color", "never", "accountbalance"]);
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("camel.js"), "{text}");
+    assert!(
+        text.contains("  2:   return fetchAccountBalance();"),
+        "{text}"
+    );
+    assert!(
+        text.contains("1 result (0 by name, 1 by content)"),
+        "{text}"
+    );
+    let notes = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        notes.contains(
+            "no word begins with \"accountbalance\"; showing the words that have it in them, \
+             such as \"fetchaccountbalance\""
+        ),
+        "{notes}"
+    );
+    assert_eq!(sandbox.names(&["username"]), ["camel.js"]);
+
+    // Unless asked to take the words as typed.
+    for exact in [
+        &["search", "--exact", "accountbalance"][..],
+        &["search", "--word", "accountbalance"][..],
+        &["search", "\"accountbalance\""][..],
+        &["search", "-n", "accountbalance"][..],
+    ] {
+        let output = sandbox.run(exact);
+        assert_eq!(output.status.code(), Some(1), "{exact:?}");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("showing"));
+    }
+    // What a wildcard asks for is what it always was.
+    assert_eq!(sandbox.names(&["*accountbalance*"]), ["camel.js"]);
+}
+
+#[test]
 fn rare_spellings_get_a_suggestion() {
     let sandbox = Sandbox::new();
     for i in 0..24 {
@@ -478,6 +527,35 @@ fn output_formats() {
     );
     let reversed = sandbox.ok(&["search", "-p", "-l", "1", "--sort", "name", "-r", "sample"]);
     assert!(reversed.trim_end().ends_with("sample.xlsx"), "{reversed}");
+
+    // Paths ended by a NUL, for what reads names that way: nothing else is
+    // printed, and no new line. `-0` alone says paths only.
+    for args in [
+        &["search", "-0", "--sort", "name", "sample"][..],
+        &["search", "-p", "--print0", "--sort", "name", "sample"][..],
+    ] {
+        let listed = sandbox.ok(args);
+        assert!(
+            listed.ends_with('\0') && !listed.contains('\n'),
+            "{listed:?}"
+        );
+        let paths: Vec<&str> = listed.split_terminator('\0').collect();
+        assert_eq!(paths.len(), 12, "{paths:?}");
+        assert!(paths[0].ends_with("sample.doc"), "{paths:?}");
+        assert!(paths.iter().all(|path| Path::new(path).is_file()));
+    }
+    // A name with a new line in it comes through whole. (Windows has no
+    // such names.)
+    #[cfg(unix)]
+    {
+        let odd = sandbox.docs.join("two\nlines walrus.txt");
+        std::fs::write(&odd, "nothing in particular\n").unwrap();
+        sandbox.index();
+        let listed = sandbox.ok(&["search", "-0", "-n", "two", "lines", "walrus"]);
+        assert_eq!(listed, format!("{}\0", odd.display()));
+    }
+    let both = sandbox.run(&["search", "-0", "--json", "sample"]);
+    assert_eq!(both.status.code(), Some(2));
 
     // No results: exit code 1.
     let none = sandbox.run(&["search", "nosuchthinganywhere"]);

@@ -4,10 +4,12 @@
 
 mod app;
 mod appimage;
+mod complete;
 mod desktop;
 mod dragout;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod fileclip;
+mod help;
 mod icons;
 mod openpage;
 mod openwith;
@@ -290,6 +292,13 @@ fn main() -> ExitCode {
     log::info!("Anything {} starting", env!("CARGO_PKG_VERSION"));
     // Before the window is made, which asks for them.
     appimage::bring_libraries();
+    // What the window cannot be made without is said here, in words: the
+    // window toolkit ends the program over it, and says so to nobody who
+    // did not start the program in a terminal.
+    if let Some(missing) = platform::missing_for_the_window() {
+        fatal(&missing);
+        return ExitCode::FAILURE;
+    }
 
     // An index in a place of its own is found again by naming that place.
     let program_args = match &args.data_dir {

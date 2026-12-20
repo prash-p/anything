@@ -216,6 +216,31 @@ If that finds nothing, a second attempt also replaces words that do exist
 but are rare next to a far more common near word — a misspelling that
 somebody else made in a document.
 
+Before a word is taken for misspelt, it is asked whether it is a word at
+all, or part of one. The content index finds a word by the beginning of a
+term, so `accountbalance` finds nothing where the text says
+`fetchAccountBalance`, which the tokenizer keeps as one term. A word of
+the failed search that is the beginning of no term is therefore looked
+for *inside* terms: a substring automaton (Knuth–Morris–Pratt, a state for
+each byte of the word that was matched so far) is run along the term
+dictionary, as the Levenshtein automaton is. Unlike that one it can leave
+no part of the dictionary out, so the segments of the index are gone
+through side by side, the walk ends as soon as the search is no longer
+wanted, and its answer is kept for the second attempt. If terms hold the
+word, the
+word becomes the wildcard `*word*` in the rewritten query — every term
+that holds it, not just the ones named in the note — and the correction
+is marked `inside`, so that the interfaces say "no word begins with …"
+and not "nothing found for …". Only where no term holds it is a near
+spelling looked for.
+
+This is done at search time, and only for a search that failed, on
+purpose. Cutting such terms apart when they are indexed (at capital
+letters, at digits) would find them at once, but it changes what is in
+the index: every installed copy would have to read every file again —
+and fetch every file that a cloud folder keeps online — for a case that
+a second look at the dictionary answers in a few milliseconds.
+
 The same test gives "did you mean": after a search with few results, the
 interface asks `Engine::suggest` on the search thread, once the results are
 already on screen. A suggestion is only made if the other spelling, searched
@@ -859,6 +884,27 @@ The window is an immediate-mode egui application.
   counts as one is decided in `app.rs` (something was done with a result,
   or it stood for a while with results) and what is kept of the typing
   that led to it in `Searches::remember`.
+- `complete.rs` — what can be written after `type:` and `ext:`, in a list
+  under the search box while one of them is typed. Which value is being
+  typed at the cursor, what is offered for it and how it is written into
+  the search are plain functions with tests; the kinds are a table that a
+  test holds against `Category::parse`, and the extensions are counted in
+  the file table (`FileTable::extension_counts`, one pass over a column)
+  when the index has changed since they were last asked for. The list
+  takes two keys, Tab and Escape, before the search box sees them: the
+  arrows and Enter are the results'.
+- `help.rs` — the sheet that says how to search (`F1`). Its examples are
+  a table, and a test parses every one of them, so that the sheet cannot
+  promise what the search does not understand.
+- `platform.rs` — what is asked of the desktop: opening and showing
+  files, the trash, renaming, a terminal. On Linux there is no one way
+  to open a terminal, so the candidates are a list — the one named in
+  `TERMINAL`, `xdg-terminal-exec`, the desktop's own, Debian's
+  `x-terminal-emulator`, then the common ones — and the first that
+  starts and does not end unhappily within a moment is it. Here is also
+  the question asked before any window is made: whether the window will
+  be an X11 one and the library for its keyboard is missing, which the
+  window toolkit answers by ending the program.
 - `settings.rs` — the settings dialog and the first-run screen. The
   filters page changes a copy of the list; **Save** writes it and hands
   it to the window, which holds the name of the filter that is on

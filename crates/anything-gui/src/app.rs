@@ -15,8 +15,10 @@ use anything_core::text::format_count;
 use eframe::egui::{self, Align, Align2, FontId, Key, Layout, Modifiers, RichText, TextEdit, Ui};
 use serde::{Deserialize, Serialize};
 
+use crate::complete;
 use crate::desktop::{Activation, Command, Desktop};
 use crate::dragout::{DragOut, Ended, Feedback};
+use crate::help::Help;
 use crate::icons::{self, Symbol};
 use crate::openwith::{self, Program};
 use crate::platform;
@@ -225,6 +227,16 @@ enum Confirm {
     Exclude(Vec<Item>),
 }
 
+/// A file or folder that is being given another name.
+struct Renaming {
+    item: Item,
+    /// The name as it stands in the question.
+    name: String,
+    /// The question is new: its text field gets the keyboard, with the
+    /// name marked up to its extension, which is seldom what changes.
+    fresh: bool,
+}
+
 /// A search that has stood this long with results on screen is taken to be
 /// one that was meant.
 const SETTLED: Duration = Duration::from_millis(2500);
@@ -292,6 +304,17 @@ pub struct AnythingApp {
     reports: (mpsc::Sender<Report>, mpsc::Receiver<Report>),
     /// A question that is on screen.
     confirm: Option<Confirm>,
+    /// The file that is being renamed, while its new name is asked for.
+    renaming: Option<Renaming>,
+    /// The sheet that says how to search.
+    help: Help,
+    /// What can be written after `type:` and `ext:`, under the search box
+    /// while one of them is typed; and where on screen it belongs.
+    complete: complete::List,
+    complete_at: Option<egui::Pos2>,
+    /// Where the cursor of the search box is to go (in characters), after
+    /// something was written into the search for the user.
+    place_cursor: Option<usize>,
     /// Files on their way out of the window.
     dragout: DragOut,
     /// The user began to drag the selected results this frame.
@@ -401,6 +424,11 @@ impl AnythingApp {
             ctx: ctx.clone(),
             reports: mpsc::channel(),
             confirm: None,
+            renaming: None,
+            help: Help::default(),
+            complete: complete::List::default(),
+            complete_at: None,
+            place_cursor: None,
             dragout: DragOut::default(),
             drag_wanted: false,
             dragged: Vec::new(),
@@ -718,6 +746,37 @@ impl AnythingApp {
         }
     }
 
+    /// Something was chosen from the list of what can be written after a
+    /// filter: it is written there, and typing goes on behind it.
+    fn completed(&mut self, taken: Option<complete::Taken>) {
+        let Some(taken) = taken else {
+            return;
+        };
+        // (The list was for the search as it stood.)
+        if taken.typing.end > self.query.len()
+            || !self.query.is_char_boundary(taken.typing.start)
+            || !self.query.is_char_boundary(taken.typing.end)
+        {
+            return;
+        }
+        let cursor = complete::write(&mut self.query, &taken.typing, &taken.value);
+        self.place_cursor = Some(cursor);
+        self.submit_search(false);
+    }
+
+    /// Search in this folder: for everything in it, until more is typed.
+    fn search_in_folder(&mut self, folder: &str) {
+        let Some(search) = search_in(folder) else {
+            self.toast("This folder's name cannot be written in a search", true);
+            return;
+        };
+        // (A regular expression is the whole search, and has no filters.)
+        self.state.regex = false;
+        self.place_cursor = Some(search.chars().count());
+        self.query = search;
+        self.submit_search(false);
+    }
+
     fn toast(&mut self, text: impl Into<String>, error: bool) {
         self.toast = Some(Toast {
             text: text.into(),
@@ -951,6 +1010,52 @@ impl AnythingApp {
         }
     }
 
+    /// Open a terminal where this row's file is.
+    fn terminal_at_row(&mut self, row: usize) {
+        if let Some(item) = self.item_of_row(row) {
+            self.used(std::slice::from_ref(&item));
+            self.note_search(true);
+            self.launch(move || platform::open_terminal(&item.path));
+        }
+    }
+
+    /// Ask for another name for the one file that is selected.
+    fn ask_about_renaming(&mut self) {
+        match self.results.selected_count() {
+            0 => {}
+            1 => {
+                if let Some(item) = self.targets().into_iter().next() {
+                    self.renaming = Some(Renaming {
+                        name: item.name.clone(),
+                        item,
+                        fresh: true,
+                    });
+                }
+            }
+            _ => self.toast("Select one file to rename it", true),
+        }
+    }
+
+    fn rename_item(&mut self, item: Item, name: String) {
+        self.used(std::slice::from_ref(&item));
+        self.note_search(true);
+        let engine = self.engine.clone();
+        // Off this thread: the folder may be on a slow drive.
+        self.launch_reporting(move || {
+            let renamed = match platform::rename(&item.path, &name) {
+                Ok(renamed) if renamed == item.path => return None,
+                Ok(renamed) => renamed,
+                Err(failure) => return Some(Err(failure)),
+            };
+            // The index hears of it now, under both names.
+            engine.paths_changed(vec![
+                std::path::PathBuf::from(&item.path),
+                std::path::PathBuf::from(&renamed),
+            ]);
+            Some(Ok(format!("Renamed to {name}")))
+        });
+    }
+
     /// The full paths of what is selected, one to a line.
     fn copy_paths(&mut self, ctx: &egui::Context) {
         let items = self.targets();
@@ -1163,7 +1268,11 @@ impl AnythingApp {
 
     /// Global keyboard shortcuts. Consumed before any widget sees them.
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if self.settings.is_open() || self.confirm.is_some() {
+        if self.settings.is_open()
+            || self.confirm.is_some()
+            || self.renaming.is_some()
+            || self.help.is_open()
+        {
             return;
         }
         // While files are dragged, the one key that means anything is the
@@ -1196,6 +1305,21 @@ impl AnythingApp {
                 return;
             }
         }
+        // And the list of what can be written after a filter, for the two
+        // keys that are its own.
+        if self.complete.is_open() {
+            let taken = self.complete.keys(ctx, &self.query);
+            let put_away = taken.is_none() && !self.complete.is_open();
+            self.completed(taken);
+            if put_away {
+                // Escape takes the keyboard from a text field. Here it
+                // was the list's key: the cursor stays where it is.
+                let cursor = TextEdit::load_state(ctx, search_box)
+                    .and_then(|state| state.cursor.char_range())
+                    .map_or(self.query.chars().count(), |range| range.primary.index.0);
+                self.place_cursor = Some(cursor);
+            }
+        }
         // Copying means the text that is marked, if any is: in the preview
         // or, for whoever is not among the results, in the search box.
         // Otherwise it means the files that are selected.
@@ -1221,6 +1345,7 @@ impl AnythingApp {
         let mut escape = false;
         let mut recall = false;
         let mut keep_search = false;
+        let mut rename = false;
         let mut step_match: Option<bool> = None;
         let mut movement: isize = 0;
         // Shift was held: the selection grows instead of moving.
@@ -1274,6 +1399,12 @@ impl AnythingApp {
             if input.consume_key(Modifiers::NONE, Key::F5) {
                 self.engine.rescan();
             }
+            if input.consume_key(Modifiers::NONE, Key::F1) {
+                self.help.toggle();
+            }
+            if input.consume_key(Modifiers::NONE, Key::F2) {
+                rename = true;
+            }
             if input.consume_key(Modifiers::COMMAND, Key::D) {
                 keep_search = true;
             }
@@ -1320,6 +1451,9 @@ impl AnythingApp {
         }
         if keep_search {
             self.toggle_saved();
+        }
+        if rename {
+            self.ask_about_renaming();
         }
         if movement != 0 {
             self.results.move_selection(movement, extend);
@@ -1387,11 +1521,26 @@ impl AnythingApp {
     }
 
     fn search_bar(&mut self, ui: &mut Ui, palette: &Palette) {
+        // The list of what can be written after a filter, where the search
+        // box put it the last time. Before the box: a click on the list is
+        // a click beside the box, which lets go of the keyboard for it and
+        // would have the list put away before the click was seen.
+        if let Some(at) = self.complete_at {
+            let taken = self.complete.ui(ui.ctx(), at, palette);
+            self.completed(taken);
+        }
         let mut changed = false;
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let side = ui.spacing().interact_size.y;
+                if ui
+                    .add_sized([side, side], egui::Button::new("?"))
+                    .on_hover_text("How to search (F1)")
+                    .clicked()
+                {
+                    self.help.toggle();
+                }
                 if icons::symbol_button(ui, Symbol::Gear, side, true)
                     .on_hover_text(format!("Settings ({}+,)", platform::CMD))
                     .clicked()
@@ -1477,6 +1626,9 @@ impl AnythingApp {
                     .hint_text("Search file names and contents…")
                     .font(FontId::proportional(16.0))
                     .margin(egui::Margin::symmetric(10, 7))
+                    // Tab writes out what is offered after a filter, and
+                    // goes to the next button otherwise.
+                    .lock_focus(self.complete.is_open())
                     .desired_width(f32::INFINITY);
                 let output = edit.show(ui);
                 self.search_box = Some(output.response.response.rect);
@@ -1499,6 +1651,46 @@ impl AnythingApp {
                         .cursor
                         .set_char_range(Some(egui::text::CCursorRange::two(start, end)));
                     state.store(ui.ctx(), id);
+                }
+                if let Some(at) = self.place_cursor.take() {
+                    output.response.response.request_focus();
+                    let mut state = output.state.clone();
+                    let at = egui::text::CCursor::new(at.min(self.query.chars().count()));
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(at)));
+                    state.store(ui.ctx(), id);
+                    self.in_list = false;
+                    self.complete.close();
+                    self.complete_at = None;
+                } else {
+                    // What can be written after `type:` and `ext:`, for
+                    // whoever is typing one of them here.
+                    let typing = output.response.response.has_focus()
+                        && !self.in_list
+                        && !self.state.regex
+                        && !self.recall.is_open();
+                    let cursor = output
+                        .state
+                        .cursor
+                        .char_range()
+                        .filter(|range| typing && range.is_empty())
+                        .map(|range| range.primary.index.0);
+                    let was_open = self.complete.is_open();
+                    self.complete.update(&self.query, cursor, &self.engine);
+                    if self.complete.is_open() != was_open {
+                        // The search box is told at once whose key Tab is.
+                        ui.ctx().request_repaint();
+                    }
+                    self.complete_at = self.complete.begins_at(&self.query).map(|chars| {
+                        let begins = output
+                            .galley
+                            .pos_from_cursor(egui::text::CCursor::new(chars));
+                        egui::pos2(
+                            output.galley_pos.x + begins.left() - 14.0,
+                            output.response.response.rect.bottom() + 4.0,
+                        )
+                    });
                 }
             });
         });
@@ -1952,6 +2144,9 @@ impl AnythingApp {
                 RowAction::OpenWith(program) => self.open_with(program),
                 RowAction::ChooseProgram => self.choose_program(),
                 RowAction::Reveal(row) => self.reveal_row(row),
+                RowAction::SearchIn(folder) => self.search_in_folder(&folder),
+                RowAction::Terminal(row) => self.terminal_at_row(row),
+                RowAction::Rename => self.ask_about_renaming(),
                 RowAction::CopyFiles => self.copy_files(),
                 RowAction::CopyPaths => self.copy_paths(&ctx),
                 RowAction::CopyNames => self.copy_names(&ctx),
@@ -2217,6 +2412,90 @@ impl AnythingApp {
         self.show_problems = open;
     }
 
+    /// Asks for the new name of the file that is being renamed.
+    fn rename_question(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let Some(renaming) = &mut self.renaming else {
+            return;
+        };
+        let problem = platform::name_problem(&renaming.name);
+        let changed = renaming.name != renaming.item.name;
+        let mut answer: Option<bool> = None;
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(18));
+        let modal = egui::Modal::new(egui::Id::unique("rename")).frame(frame);
+        let response = modal.show(ctx, |ui| {
+            ui.set_width(460.0_f32.min(ctx.content_rect().width() - 72.0));
+            ui.heading(if renaming.item.is_dir {
+                "Rename the folder"
+            } else {
+                "Rename the file"
+            });
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(small(
+                    &crate::results::shorten_home(&renaming.item.path),
+                    palette.dim,
+                ))
+                .truncate(),
+            );
+            ui.add_space(6.0);
+            let id = egui::Id::unique("rename-name");
+            let output = TextEdit::singleline(&mut renaming.name)
+                .id(id)
+                .desired_width(f32::INFINITY)
+                .show(ui);
+            if std::mem::take(&mut renaming.fresh) {
+                output.response.response.request_focus();
+                let marked = name_without_extension(&renaming.name, renaming.item.is_dir);
+                let mut state = output.state.clone();
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(marked),
+                    )));
+                state.store(ui.ctx(), id);
+            }
+            let entered = output.response.response.lost_focus()
+                && ui.input(|input| input.key_pressed(Key::Enter));
+            ui.add_space(4.0);
+            // (A line for it always, so that the question does not jump.)
+            let said = match problem {
+                Some(problem) if !renaming.name.is_empty() => problem,
+                _ => "",
+            };
+            ui.label(small(said, palette.error));
+            ui.add_space(4.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let can = problem.is_none() && changed;
+                    if ui.add_enabled(can, egui::Button::new("Rename")).clicked()
+                        || (entered && can)
+                    {
+                        answer = Some(true);
+                    } else if entered {
+                        // Enter on a name that will not do: stay with it.
+                        output.response.response.request_focus();
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        });
+        if answer.is_none() && response.should_close() {
+            answer = Some(false);
+        }
+        match (answer, self.renaming.take()) {
+            (Some(true), Some(renaming)) => self.rename_item(renaming.item, renaming.name),
+            (Some(_), _) => {}
+            (None, renaming) => self.renaming = renaming,
+        }
+        if answer.is_some() {
+            self.focus_search = true;
+        }
+    }
+
     /// Asked the first time the window is closed.
     fn closing_question(&mut self, ctx: &egui::Context, palette: &Palette) {
         if !self.asking_about_closing {
@@ -2384,44 +2663,134 @@ fn suggestion_notice(ui: &mut Ui, suggestion: &Suggestion, palette: &Palette) ->
     clicked
 }
 
-/// Says which misspelt words were replaced, above the results they found.
+/// What is said above results that were found another way than they were
+/// asked for: the pieces of the sentence, and which of them are the words
+/// it is about.
+fn corrections_sentence(corrections: &[Correction]) -> Vec<(String, bool)> {
+    let mut parts: Vec<(String, bool)> = Vec::new();
+    let plain = |parts: &mut Vec<(String, bool)>, text: &str| match parts.last_mut() {
+        Some((last, false)) => last.push_str(text),
+        _ => parts.push((text.to_string(), false)),
+    };
+    for (i, correction) in corrections.iter().enumerate() {
+        let after_alike = i > 0 && corrections[i - 1].inside == correction.inside;
+        plain(
+            &mut parts,
+            match (i, correction.inside, after_alike) {
+                (0, false, _) => "Nothing found for ",
+                (0, true, _) => "No word begins with ",
+                (_, false, true) => " and for ",
+                (_, false, false) => "; nothing found for ",
+                (_, true, _) => "; no word begins with ",
+            },
+        );
+        parts.push((correction.typed.clone(), true));
+        plain(
+            &mut parts,
+            if correction.inside {
+                " \u{2014} showing the words that have it in them, such as "
+            } else {
+                " \u{2014} showing "
+            },
+        );
+        for (j, used) in correction.used.iter().enumerate() {
+            if j > 0 {
+                plain(
+                    &mut parts,
+                    if j + 1 == correction.used.len() {
+                        " and "
+                    } else {
+                        ", "
+                    },
+                );
+            }
+            parts.push((used.clone(), true));
+        }
+    }
+    plain(&mut parts, ".  ");
+    parts
+}
+
+/// Why the results above are not those of the search as it was typed.
+fn corrections_reason(corrections: &[Correction]) -> String {
+    let mut reason = String::new();
+    if corrections.iter().any(|correction| !correction.inside) {
+        reason.push_str(
+            "The search found nothing as typed, so similar words that do occur were \
+             tried instead.",
+        );
+    }
+    if corrections.iter().any(|correction| correction.inside) {
+        if !reason.is_empty() {
+            reason.push_str("\n\n");
+        }
+        reason.push_str(
+            "In the text of files a word is looked for at the beginning of words. The \
+             search found nothing that way, so the word was looked for inside words \
+             too. Write *word* to have that at once.",
+        );
+    }
+    reason.push_str(
+        "\n\nPut a word in quotes to search for exactly that word, or switch this off \
+         in the settings.",
+    );
+    reason
+}
+
+/// Says which words were searched for instead of the ones that were typed,
+/// above the results they found.
 fn corrections_notice(ui: &mut Ui, corrections: &[Correction], palette: &Palette) {
     if corrections.is_empty() {
         return;
     }
-    let plain = |text: &str| RichText::new(text).color(palette.dim);
-    let word = |text: &str| RichText::new(text).strong();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space(6.0);
-        for (i, correction) in corrections.iter().enumerate() {
-            ui.label(plain(if i == 0 {
-                "Nothing found for "
+        for (text, is_word) in corrections_sentence(corrections) {
+            ui.label(if is_word {
+                RichText::new(text).strong()
             } else {
-                " and for "
-            }));
-            ui.label(word(&correction.typed));
-            ui.label(plain(" \u{2014} showing "));
-            for (j, used) in correction.used.iter().enumerate() {
-                if j > 0 {
-                    ui.label(plain(if j + 1 == correction.used.len() {
-                        " and "
-                    } else {
-                        ", "
-                    }));
-                }
-                ui.label(word(used));
-            }
+                RichText::new(text).color(palette.dim)
+            });
         }
-        ui.label(plain(".  "));
-        ui.label(small("Why?", palette.faint)).on_hover_text(
-            "The search found nothing as typed, so similar words that do occur were \
-             tried instead. Put a word in quotes to search for exactly that word, or \
-             switch this off in the settings.",
-        );
+        ui.label(small("Why?", palette.faint))
+            .on_hover_text(corrections_reason(corrections));
     });
     ui.add_space(2.0);
     ui.separator();
+}
+
+/// The search for what is in this folder, ready for more to be typed
+/// after it. `None` for a folder whose name cannot be written in a
+/// search: quotes keep a path together, and so one cannot be part of it.
+fn search_in(folder: &str) -> Option<String> {
+    if folder.is_empty() || folder.contains('"') {
+        return None;
+    }
+    // Quotes where anything in the path could be taken for more than part
+    // of a path: a space ends a word, `;` begins another folder.
+    let plain = folder
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-' | ':' | '~'));
+    Some(if plain {
+        format!("in:{folder} ")
+    } else {
+        format!("in:\"{folder}\" ")
+    })
+}
+
+/// How many characters of this name come before its extension: what is
+/// marked when the name is to be changed. All of the name of a folder,
+/// and of a file whose name is nothing but an extension (`.profile`).
+fn name_without_extension(name: &str, is_dir: bool) -> usize {
+    let all = name.chars().count();
+    if is_dir {
+        return all;
+    }
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => name[..dot].chars().count(),
+        _ => all,
+    }
 }
 
 /// What an action in the background has to say: that it is done, or why
@@ -2620,6 +2989,15 @@ impl eframe::App for AnythingApp {
                 );
                 self.chosen(chosen);
             }
+            let help_was_open = self.help.is_open();
+            if let Some(example) = self.help.ui(&ctx, &palette) {
+                self.state.regex = false;
+                self.query = example;
+                self.submit_search(false);
+            }
+            if help_was_open && !self.help.is_open() {
+                self.focus_search = true;
+            }
         }
 
         let status = self.status.clone();
@@ -2653,6 +3031,7 @@ impl eframe::App for AnythingApp {
         self.follow(link.map(update::ui::Action::Open));
         self.closing_question(&ctx, &palette);
         self.confirm_question(&ctx, &palette);
+        self.rename_question(&ctx, &palette);
         if self.state.typo_tolerance != typo_tolerance || self.state.favor_used != favor_used {
             self.submit_search(true);
         }
@@ -2693,6 +3072,118 @@ mod tests {
         assert_eq!(ago(23 * 3600 + 3599), "23 hours ago");
         assert_eq!(ago(86_400), "1 day ago");
         assert_eq!(ago(40 * 86_400), "40 days ago");
+    }
+
+    #[test]
+    fn the_note_above_corrected_results_says_what_was_done() {
+        let correction = |typed: &str, used: &[&str], inside: bool| Correction {
+            typed: typed.to_string(),
+            used: used.iter().map(|word| word.to_string()).collect(),
+            inside,
+        };
+        let said = |corrections: &[Correction]| -> String {
+            corrections_sentence(corrections)
+                .into_iter()
+                .map(|(text, is_word)| if is_word { format!("[{text}]") } else { text })
+                .collect()
+        };
+        assert_eq!(
+            said(&[correction("recieve", &["receive"], false)]),
+            "Nothing found for [recieve] \u{2014} showing [receive].  "
+        );
+        assert_eq!(
+            said(&[
+                correction("recieve", &["receive", "relieve", "recife"], false),
+                correction("quartely", &["quarterly"], false),
+            ]),
+            "Nothing found for [recieve] \u{2014} showing [receive], [relieve] and [recife] \
+             and for [quartely] \u{2014} showing [quarterly].  "
+        );
+        // A word that is no word's beginning was not misspelt.
+        assert_eq!(
+            said(&[correction(
+                "balance",
+                &["accountbalance", "rebalance"],
+                true
+            )]),
+            "No word begins with [balance] \u{2014} showing the words that have it in them, \
+             such as [accountbalance] and [rebalance].  "
+        );
+        assert_eq!(
+            said(&[
+                correction("balance", &["rebalance"], true),
+                correction("recieve", &["receive"], false),
+                correction("versicher", &["versicherung"], true),
+            ]),
+            "No word begins with [balance] \u{2014} showing the words that have it in them, \
+             such as [rebalance]; nothing found for [recieve] \u{2014} showing [receive]; \
+             no word begins with [versicher] \u{2014} showing the words that have it in \
+             them, such as [versicherung].  "
+        );
+        // Why: only what happened is explained.
+        let typo = corrections_reason(&[correction("recieve", &["receive"], false)]);
+        assert!(typo.contains("similar words") && !typo.contains("inside words"));
+        let inside = corrections_reason(&[correction("balance", &["rebalance"], true)]);
+        assert!(inside.contains("inside words") && !inside.contains("similar words"));
+        assert!(inside.contains("quotes"));
+    }
+
+    #[test]
+    fn a_folder_is_written_into_a_search_as_the_one_place_to_look() {
+        use anything_core::query::{self, AtomKind};
+        assert_eq!(search_in("/mnt/video").as_deref(), Some("in:/mnt/video "));
+        assert_eq!(
+            search_in("/home/me/My Documents").as_deref(),
+            Some("in:\"/home/me/My Documents\" ")
+        );
+        assert_eq!(search_in(r"C:\Videos").as_deref(), Some(r"in:C:\Videos "));
+        assert_eq!(search_in("/a/b\"c"), None);
+        assert_eq!(search_in(""), None);
+        // The search understands each as that folder, whatever is in its
+        // name, and what is typed after it as words.
+        for folder in [
+            "/mnt/video",
+            "/",
+            "/home/me/My Documents",
+            "/home/me/a;b",
+            "/home/me/!old",
+            "/home/me/R&D (2024)",
+            "/home/me/-drafts",
+            "/home/me/type:pdf",
+            "/home/me/über uns",
+            r"C:\Users\me\My Documents",
+            r"C:\",
+        ] {
+            let search = search_in(folder).unwrap() + "report";
+            let parsed = query::parse(&search, &SearchOptions::default(), Now::system());
+            assert!(
+                parsed.warnings.is_empty(),
+                "{search}: {:?}",
+                parsed.warnings
+            );
+            let places: Vec<&AtomKind> = parsed
+                .atoms()
+                .map(|atom| &atom.kind)
+                .filter(|kind| matches!(kind, AtomKind::In { .. }))
+                .collect();
+            let wanted = AtomKind::In {
+                any: vec![folder.to_string()],
+                none: Vec::new(),
+            };
+            assert_eq!(places, [&wanted], "{search}");
+            assert_eq!(parsed.atoms().count(), 2, "{search}");
+        }
+    }
+
+    #[test]
+    fn the_name_is_marked_up_to_its_extension() {
+        assert_eq!(name_without_extension("letter.txt", false), 6);
+        assert_eq!(name_without_extension("archive.tar.gz", false), 11);
+        assert_eq!(name_without_extension("Makefile", false), 8);
+        assert_eq!(name_without_extension(".profile", false), 8);
+        assert_eq!(name_without_extension("über.txt", false), 4);
+        assert_eq!(name_without_extension("photos.2024", true), 11);
+        assert_eq!(name_without_extension("", false), 0);
     }
 
     #[test]
