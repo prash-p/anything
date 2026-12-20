@@ -67,6 +67,30 @@ done
 refresh
 
 echo "Anything is installed in $prefix."
+# A window on an X11 display needs this library for the keyboard, and not
+# every system has it. (Under Wayland the window does without.)
+has_x11_keyboard() {
+    if command -v ldconfig >/dev/null 2>&1 &&
+        ldconfig -p 2>/dev/null | grep -q 'libxkbcommon-x11\.so'; then
+        return 0
+    fi
+    for dir in /usr/lib /usr/lib64 /usr/local/lib /lib /lib64 /usr/lib/*-linux-gnu*; do
+        for lib in "$dir"/libxkbcommon-x11.so*; do
+            [ -e "$lib" ] && return 0
+        done
+    done
+    return 1
+}
+if ! has_x11_keyboard; then
+    echo
+    echo "Note: the library libxkbcommon-x11 was not found. Anything needs it for"
+    echo "its window on an X11 display (not under Wayland). Install it with one of:"
+    echo "  sudo apt install libxkbcommon-x11-0     (Debian, Ubuntu, Mint)"
+    echo "  sudo dnf install libxkbcommon-x11       (Fedora)"
+    echo "  sudo pacman -S libxkbcommon-x11         (Arch)"
+    echo "  sudo zypper install libxkbcommon-x11-0  (openSUSE)"
+    echo
+fi
 case ":$PATH:" in
     *":$bin:"*) echo "Start it from your application menu or run: anything" ;;
     *) echo "Start it from your application menu or run: $bin/anything"

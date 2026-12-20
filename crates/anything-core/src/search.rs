@@ -218,10 +218,11 @@ pub fn search_favoring(
     let query = narrowed(&typed, &filter);
     let mut results = run_query(table, content, request, &query, used, now, cancel)?;
     if results.hits.is_empty() {
+        let seen = fuzzy::Seen::default();
         for rare_too in [false, true] {
             // Only what was typed can be misspelt.
             let Some((corrected, corrections)) =
-                fuzzy::correct(&typed, options, table, content, rare_too, cancel)
+                fuzzy::correct(&typed, options, table, content, rare_too, &seen, cancel)
             else {
                 continue;
             };
@@ -1761,6 +1762,145 @@ mod tests {
     }
 
     #[test]
+    fn a_word_is_found_inside_words_when_it_begins_none() {
+        let f = fixture_of(&[
+            (
+                "camel.js",
+                100,
+                1,
+                Some("function getUserName() { return fetchAccountBalance(); }"),
+            ),
+            (
+                "police.txt",
+                100,
+                2,
+                Some("Die Krankenversicherung, die Lebensversicherung und die Krankenversicherung"),
+            ),
+            (
+                "sheet.txt",
+                100,
+                3,
+                Some("only a balance sheet, and a quarterly one"),
+            ),
+        ]);
+        let all = SearchOptions::default();
+        let inside = |text: &str, options: SearchOptions| {
+            let results = f.run(&SearchRequest {
+                text: text.into(),
+                options,
+                ..Default::default()
+            });
+            let mut names = f.names_of(&results);
+            names.sort();
+            let held: Vec<(String, Vec<String>, bool)> = results
+                .corrections
+                .iter()
+                .map(|c| (c.typed.clone(), c.used.clone(), c.inside))
+                .collect();
+            (names, held)
+        };
+        let held = |typed: &str, used: &[&str]| {
+            vec![(
+                typed.to_string(),
+                used.iter().map(|u| u.to_string()).collect::<Vec<_>>(),
+                true,
+            )]
+        };
+
+        // The end of a word of a program, and the end of a compound.
+        let (names, notes) = inside("accountbalance", all);
+        assert_eq!(names, ["camel.js"]);
+        assert_eq!(notes, held("accountbalance", &["fetchaccountbalance"]));
+        let (names, notes) = inside("AccountBalance", all);
+        assert_eq!(names, ["camel.js"]);
+        assert_eq!(notes, held("accountbalance", &["fetchaccountbalance"]));
+        // The middle of one; the words that hold it, the most common first.
+        let (names, notes) = inside("versicher", all);
+        assert_eq!(names, ["police.txt"]);
+        assert_eq!(
+            notes,
+            held("versicher", &["krankenversicherung", "lebensversicherung"])
+        );
+        // In the text only, where that is what is searched.
+        let (names, notes) = inside("content:username", all);
+        assert_eq!(names, ["camel.js"]);
+        assert_eq!(notes, held("username", &["getusername"]));
+
+        // With the other words of the search, as any word.
+        let (names, notes) = inside("accountbalance function", all);
+        assert_eq!(names, ["camel.js"]);
+        assert_eq!(notes, held("accountbalance", &["fetchaccountbalance"]));
+        let (names, notes) = inside("accountbalance | zzzzqq", all);
+        assert_eq!(names, ["camel.js"]);
+        assert_eq!(notes, held("accountbalance", &["fetchaccountbalance"]));
+        // An alternative that finds something is a search that found
+        // something: only one that finds nothing is looked at again.
+        let (names, notes) = inside("accountbalance | sheet", all);
+        assert_eq!(names, ["sheet.txt"]);
+        assert!(notes.is_empty());
+        // Words that are never together stay not found.
+        let (names, notes) = inside("accountbalance sheet", all);
+        assert!(names.is_empty() && notes.is_empty(), "{names:?} {notes:?}");
+
+        // A word that begins a word is searched for as it is: what it finds
+        // is not added to.
+        let (names, notes) = inside("balance", all);
+        assert_eq!(names, ["sheet.txt"]);
+        assert!(notes.is_empty());
+        // A misspelt word is in no word, and is still put right.
+        let (names, notes) = inside("quartely", all);
+        assert_eq!(names, ["sheet.txt"]);
+        assert_eq!(
+            notes,
+            [("quartely".to_string(), vec!["quarterly".to_string()], false)]
+        );
+
+        // Not where the search says how a word is to be taken, or where
+        // it does not look in the text.
+        for (text, options) in [
+            ("\"accountbalance\"", all),
+            (
+                "accountbalance",
+                SearchOptions {
+                    whole_word: true,
+                    ..all
+                },
+            ),
+            (
+                "accountbalance",
+                SearchOptions {
+                    no_fuzzy: true,
+                    ..all
+                },
+            ),
+            (
+                "accountbalance",
+                SearchOptions {
+                    match_case: true,
+                    ..all
+                },
+            ),
+            (
+                "accountbalance",
+                SearchOptions {
+                    mode: SearchMode::Names,
+                    ..all
+                },
+            ),
+            ("name:accountbalance", all),
+            ("folder:accountbalance", all),
+            // Too short to be told from the end of any word.
+            ("nam", all),
+        ] {
+            let (names, notes) = inside(text, options);
+            assert!(
+                names.is_empty() && notes.is_empty(),
+                "{text}: {names:?} {notes:?}"
+            );
+        }
+    }
+
+    #[test]
     fn corrections_respect_exact_searches() {
         let f = fixture();
         let all = SearchOptions::default();
@@ -1903,6 +2043,7 @@ mod tests {
             [Correction {
                 typed: "recieve".into(),
                 used: vec!["receive".into()],
+                inside: false,
             }]
         );
 

@@ -184,7 +184,7 @@ fn bring(
 /// Can the library of this name be loaded as the system has it? It is let
 /// go of again: whoever needs it loads it.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn has_library(name: &str) -> bool {
+pub fn has_library(name: &str) -> bool {
     let Ok(name) = std::ffi::CString::new(name) else {
         return false;
     };

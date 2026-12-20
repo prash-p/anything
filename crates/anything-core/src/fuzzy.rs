@@ -22,6 +22,14 @@
 //! matches word beginnings, against beginnings of the same length or longer,
 //! for a word that is still being typed: `reciev` becomes `receiv`, which
 //! finds `receive` and `received`.
+//!
+//! Before any of that, a word that matches nothing is looked for *inside*
+//! the words of document text. Text is matched by the beginnings of its
+//! words, so `balance` does not find `fetchAccountBalance`, nor
+//! `versicherung` a `Krankenversicherung`: what was typed is spelt right
+//! and is no word's beginning. Where words hold it, the search is run
+//! again for those words ([`Correction::inside`]), and only a word that is
+//! in no word at all is taken for a misspelt one.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,6 +71,10 @@ pub struct Correction {
     pub typed: String,
     /// Existing words used instead, most common first.
     pub used: Vec<String>,
+    /// The word was not misspelt: it is no word's beginning, and was found
+    /// inside other words. Every word that holds it is searched for, and
+    /// `used` names the most common of them.
+    pub inside: bool,
 }
 
 /// The number of edits a word of `chars` characters may be away from what
@@ -275,6 +287,107 @@ fn candidates_in_content(content: &ContentIndex, near: &Near, found: &mut Candid
     }
 }
 
+/// Walks a term dictionary along the words that have `needle` in them,
+/// anywhere: the search for a string in a text, a state being how much of
+/// the needle has just been read.
+struct InsideAutomaton<'a> {
+    needle: Vec<u8>,
+    /// For every length of the needle that has been read, the length to go
+    /// on from when the next byte is not the needle's.
+    back: Vec<usize>,
+    /// The search is no longer wanted. A word may be anywhere in another,
+    /// so there is no part of the dictionary to leave out, and the walk
+    /// is through all of it: this is what ends it early.
+    cancel: &'a AtomicBool,
+}
+
+impl InsideAutomaton<'_> {
+    fn new<'a>(needle: &str, cancel: &'a AtomicBool) -> InsideAutomaton<'a> {
+        let needle = needle.as_bytes().to_vec();
+        let mut back = vec![0; needle.len() + 1];
+        let mut k = 0;
+        for i in 1..needle.len() {
+            while k > 0 && needle[i] != needle[k] {
+                k = back[k];
+            }
+            if needle[i] == needle[k] {
+                k += 1;
+            }
+            back[i + 1] = k;
+        }
+        InsideAutomaton {
+            needle,
+            back,
+            cancel,
+        }
+    }
+}
+
+impl Automaton for InsideAutomaton<'_> {
+    type State = usize;
+
+    fn start(&self) -> usize {
+        0
+    }
+
+    fn is_match(&self, state: &usize) -> bool {
+        *state == self.needle.len()
+    }
+
+    fn can_match(&self, _: &usize) -> bool {
+        !self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn will_always_match(&self, state: &usize) -> bool {
+        *state == self.needle.len()
+    }
+
+    fn accept(&self, state: &usize, byte: u8) -> usize {
+        let mut k = *state;
+        if k == self.needle.len() {
+            return k;
+        }
+        while k > 0 && self.needle[k] != byte {
+            k = self.back[k];
+        }
+        if self.needle[k] == byte {
+            k += 1;
+        }
+        k
+    }
+}
+
+/// The words of document text that have `word` in them, the most common
+/// first, and no more than [`MAX_REPLACEMENTS`] of them: they are named,
+/// not searched for one by one.
+fn words_holding(content: &ContentIndex, word: &str, cancel: &AtomicBool) -> Vec<String> {
+    let mut found: HashMap<Vec<u8>, u64> = HashMap::new();
+    let inside = InsideAutomaton::new(word, cancel);
+    match content.body_terms(&inside) {
+        Ok(terms) => {
+            for (term, doc_freq) in terms {
+                *found.entry(term).or_default() += u64::from(doc_freq);
+            }
+        }
+        Err(e) => log::debug!("words inside words: cannot read the vocabulary: {e}"),
+    }
+    let mut found: Vec<(String, u64)> = found
+        .into_iter()
+        .filter_map(|(term, weight)| Some((String::from_utf8(term).ok()?, weight)))
+        .collect();
+    found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    found.truncate(MAX_REPLACEMENTS);
+    found.into_iter().map(|(term, _)| term).collect()
+}
+
+/// What one attempt to put a search right found out that the next attempt
+/// would have to find out again: the words that hold a word, which takes
+/// going through the whole vocabulary.
+#[derive(Default)]
+pub struct Seen {
+    holding: parking_lot::Mutex<HashMap<String, Vec<String>>>,
+}
+
 /// The part of a word that the search is asked for.
 struct Replacement {
     distance: u8,
@@ -409,6 +522,7 @@ struct Lookup<'a> {
     options: &'a SearchOptions,
     table: &'a FileTable,
     content: Option<&'a ContentIndex>,
+    seen: &'a Seen,
     cancel: &'a AtomicBool,
 }
 
@@ -482,6 +596,31 @@ impl Lookup<'_> {
         self.in_content(word, scope) > 0 || self.in_names(word, scope) > 0
     }
 
+    /// The most common words of document text that hold `word`, which is
+    /// no word's beginning: nothing where the search is not one that looks
+    /// in the text and takes parts of words, or where the word is too
+    /// short to be told from the end of every other word.
+    fn holding(&self, word: &Word, scope: Scope) -> Vec<String> {
+        match self.content {
+            Some(content)
+                if self.sides(scope).content
+                    && !self.options.whole_word
+                    && guessable(&word.text) =>
+            {
+                if let Some(known) = self.seen.holding.lock().get(&word.text) {
+                    return known.clone();
+                }
+                let holding = words_holding(content, &word.text, self.cancel);
+                if !self.cancelled() {
+                    let mut seen = self.seen.holding.lock();
+                    seen.insert(word.text.clone(), holding.clone());
+                }
+                holding
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// Existing words near `word`.
     fn candidates(&self, word: &Word, scope: Scope, against: Against) -> Candidates {
         let max = allowed_distance(word.text.chars().count());
@@ -537,13 +676,22 @@ impl Lookup<'_> {
     }
 }
 
-fn note(corrections: &mut Vec<Correction>, typed: &str, used: impl IntoIterator<Item = String>) {
-    let at = match corrections.iter().position(|c| c.typed == typed) {
+fn note(
+    corrections: &mut Vec<Correction>,
+    typed: &str,
+    used: impl IntoIterator<Item = String>,
+    inside: bool,
+) {
+    let at = match corrections
+        .iter()
+        .position(|c| c.typed == typed && c.inside == inside)
+    {
         Some(at) => at,
         None => {
             corrections.push(Correction {
                 typed: typed.to_string(),
                 used: Vec::new(),
+                inside,
             });
             corrections.len() - 1
         }
@@ -558,19 +706,22 @@ fn note(corrections: &mut Vec<Correction>, typed: &str, used: impl IntoIterator<
 /// Rewrite `query` so that words matching nothing are replaced by near
 /// words that exist. With `rare_too`, words that match something are
 /// replaced as well when a near word is far more common. `None` when there
-/// is nothing to correct.
+/// is nothing to correct. `seen` is for the attempts at one search to
+/// share.
 pub fn correct(
     query: &Query,
     options: &SearchOptions,
     table: &FileTable,
     content: Option<&ContentIndex>,
     rare_too: bool,
+    seen: &Seen,
     cancel: &AtomicBool,
 ) -> Option<(Query, Vec<Correction>)> {
     let lookup = Lookup {
         options,
         table,
         content,
+        seen,
         cancel,
     };
     if lookup.disabled(query) {
@@ -585,9 +736,30 @@ pub fn correct(
                 alts.push(atom);
                 continue;
             };
+            let words = words_of(term);
+            // A word that is no word's beginning, but in the middle or at
+            // the end of words that are there: those words are meant, and
+            // nothing is misspelt. (A term of several words, `report-final`,
+            // is words in a row, which a part of a word cannot be.)
+            if let ([word], false) = (words.as_slice(), atom.is_dir == Some(true)) {
+                if !lookup.cancelled() && !lookup.exists(word, scope) {
+                    let holding = lookup.holding(word, scope);
+                    if !holding.is_empty() {
+                        note(&mut corrections, &word.text, holding, true);
+                        alts.push(Atom {
+                            negated: false,
+                            kind: AtomKind::Glob {
+                                pattern: format!("*{}*", &term[word.start..word.end]),
+                                scope,
+                            },
+                            is_dir: atom.is_dir,
+                        });
+                        continue;
+                    }
+                }
+            }
             // For every word of the term: what to search for instead, or
             // nothing when the word is fine as it is.
-            let words = words_of(term);
             let choices: Vec<Vec<Replacement>> = words
                 .iter()
                 .map(|word| {
@@ -632,6 +804,7 @@ pub fn correct(
                         &mut corrections,
                         &word.text,
                         picks.into_iter().map(|pick| pick.example),
+                        false,
                     );
                 }
             }
@@ -658,10 +831,12 @@ pub fn doubtful(
     content: Option<&ContentIndex>,
     cancel: &AtomicBool,
 ) -> Vec<Correction> {
+    let seen = Seen::default();
     let lookup = Lookup {
         options,
         table,
         content,
+        seen: &seen,
         cancel,
     };
     let mut doubts: Vec<Correction> = Vec::new();
@@ -680,7 +855,7 @@ pub fn doubtful(
                 return Vec::new();
             }
             if let Some(best) = lookup.more_common(&word, scope) {
-                note(&mut doubts, &word.text, [best.example]);
+                note(&mut doubts, &word.text, [best.example], false);
             }
         }
     }
@@ -733,6 +908,56 @@ mod tests {
         Near::new(typed, max, against).measure(word.as_bytes())
     }
 
+    /// Does the automaton for `needle` take `word`, read byte by byte?
+    fn holds(needle: &str, word: &str) -> bool {
+        let never = AtomicBool::new(false);
+        let inside = InsideAutomaton::new(needle, &never);
+        let mut state = inside.start();
+        for byte in word.bytes() {
+            state = inside.accept(&state, byte);
+        }
+        inside.is_match(&state)
+    }
+
+    #[test]
+    fn a_word_is_found_wherever_it_is_in_another() {
+        for word in [
+            "balance",
+            "accountbalance",
+            "balances",
+            "fetchaccountbalance",
+            "unbalanced",
+            // After a false start that is the needle's own beginning.
+            "babalance",
+            "balbalance",
+            "balanbalance",
+        ] {
+            assert!(holds("balance", word), "{word}");
+        }
+        for word in ["", "balanc", "balan ce", "ecnalab", "bal", "alance"] {
+            assert!(!holds("balance", word), "{word}");
+        }
+        // A needle that repeats itself: where to go on from after a byte
+        // that is not the next one.
+        assert!(holds("aab", "aaab"));
+        assert!(holds("abab", "abaabab"));
+        assert!(holds("abcabd", "abcabcabd"));
+        assert!(!holds("abab", "abaaba"));
+        // Bytes, so letters of several bytes are found like any other.
+        assert!(holds("größe", "schuhgrößen"));
+        // Once it is found, whatever follows changes nothing.
+        let never = AtomicBool::new(false);
+        let inside = InsideAutomaton::new("ab", &never);
+        let found = inside.accept(&inside.accept(&inside.start(), b'a'), b'b');
+        assert!(inside.is_match(&found) && inside.will_always_match(&found));
+        assert!(inside.is_match(&inside.accept(&found, b'z')));
+        // A search that is no longer wanted is not walked on with.
+        assert!(inside.can_match(&inside.start()));
+        let cancelled = AtomicBool::new(true);
+        let inside = InsideAutomaton::new("ab", &cancelled);
+        assert!(!inside.can_match(&inside.start()));
+    }
+
     #[test]
     fn short_words_are_never_guessed() {
         assert_eq!(allowed_distance(3), 0);
@@ -776,10 +1001,12 @@ mod tests {
             Correction {
                 typed: "recieve".into(),
                 used: vec!["receive".into(), "relieve".into()],
+                inside: false,
             },
             Correction {
                 typed: "drfat".into(),
                 used: vec!["draft".into()],
+                inside: false,
             },
         ];
         let rewrite = |text: &str| rewrite(text, &SearchOptions::default(), now, &corrections);

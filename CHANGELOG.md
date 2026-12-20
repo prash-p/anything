@@ -1,5 +1,58 @@
 # What changed
 
+## 0.11.0
+
+- **A word is found inside the words of a file's text when no word begins
+  with it.** In the text of files a word is looked for at the beginning
+  of words, which is what makes searching while you type quick; so
+  `accountbalance` found nothing in a file that says
+  `fetchAccountBalance`, and `versicher` nothing in one that says
+  `Krankenversicherung`. Now a search that finds nothing is tried again
+  with such a word looked for inside words, before a misspelling is
+  looked for; a line above the results says "No word begins with
+  accountbalance — showing the words that have it in them, such as
+  fetchaccountbalance", and `anything-cli` says the same.
+  - It is done only for a search that would find nothing, like the
+    correction of misspelt words, and under the same conditions: words of
+    four letters or more, not in quotes, and not with **Aa**, whole
+    words, `--exact` or the setting switched off. A search that finds
+    something is shown as it is; `*balance*` asks for the inside of words
+    whatever else is found, as it always did.
+  - Nothing about the index changed for it: no file is read again.
+- **The window says how to search.** `F1`, or the **?** next to the
+  settings, shows the words, the filters and the keys on one sheet; a
+  click on an example searches for it.
+- **After `type:` and `ext:` a list shows what can be written there**: the
+  kinds of files for `type:` (`pic` leads to `image`), and for `ext:` the
+  extensions that your files have, the most common first, each with how
+  many files have it. `Tab` writes out the first of the list, a click
+  any of it, typing narrows it, and `Esc` puts it away. The arrow keys
+  and `Enter` stay with the results.
+- **More to do with a result**, in its menu:
+  - **Search in this folder** (for a file, **Search in its folder**)
+    writes `in:` with the folder into the search box, ready for what to
+    look for there.
+  - **Rename…** (`F2`) gives the file or folder another name where it
+    is. A name that is taken is not replaced, and the index hears of the
+    new name at once.
+  - **Open terminal here** opens a terminal in the folder: Windows
+    Terminal or the command prompt on Windows, Terminal on a Mac, and on
+    Linux the terminal named in `TERMINAL`, else the one of the desktop,
+    else whichever is installed.
+- **`anything-cli search -0`** (`--print0`) prints the paths with a NUL
+  character after each instead of a new line, for `xargs -0` and the
+  like: a path may hold anything else, a new line too.
+  `anything-cli search -0 ext:log | xargs -0 rm`.
+- **On Linux, a missing `libxkbcommon-x11` is said in words.** A window
+  on an X11 display needs this library for the keyboard, and not every
+  system has it; the program built from source or unpacked from the
+  `tar.gz` then ended the moment it was to show its window, with nothing
+  to see for whoever had not started it in a terminal. Now it says what
+  is missing and which package brings it (`libxkbcommon-x11-0` on Debian
+  and Ubuntu), and `install.sh` says so when it installs. The `.deb`
+  recommends the library and the AppImage brings it along, so they were
+  not affected.
+
 ## 0.10.1
 
 - **Anything indexed its own index, and wrote it to disk without end**,

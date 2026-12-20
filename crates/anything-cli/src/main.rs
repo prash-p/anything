@@ -280,8 +280,16 @@ struct SearchArgs {
     #[arg(short = 'p', long)]
     paths_only: bool,
 
+    /// Print only the paths, each ended by a NUL character instead of a
+    /// new line
+    ///
+    /// A new line may be part of a file's name on Linux and on a Mac; a NUL
+    /// never is. For `xargs -0` and whatever else reads names that way.
+    #[arg(short = '0', long)]
+    print0: bool,
+
     /// Print one JSON object per result
-    #[arg(long, conflicts_with = "paths_only")]
+    #[arg(long, conflicts_with_all = ["paths_only", "print0"])]
     json: bool,
 
     /// Colored output
@@ -347,6 +355,12 @@ list next to the search box.
 Words match by prefix while you type: `repo` finds `report`. Use quotes or
 --word for exact words. Matching ignores case and accents unless
 --case-sensitive is given.
+
+In a file name a word may be anywhere: `port` finds `report.txt`. In the
+text of files it is the beginning of a word. A word that begins none is
+looked for inside the words of the text when the search finds nothing
+otherwise: `balance` finds `fetchAccountBalance`, and a note says so.
+`*balance*` asks for that whatever else is found.
 
 A search that finds nothing is tried again with misspelt words replaced by
 similar words that occur in your files: `recieve` finds `receive`, and a note
@@ -1383,16 +1397,25 @@ fn cmd_search(paths: DataPaths, args: SearchArgs) -> CmdResult {
         eprintln!("warning: {warning}");
     }
     for correction in &results.corrections {
-        eprintln!(
-            "note: nothing found for \"{}\"; showing results for {}",
-            correction.typed,
-            correction
-                .used
-                .iter()
-                .map(|word| format!("\"{word}\""))
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
+        let used = correction
+            .used
+            .iter()
+            .map(|word| format!("\"{word}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if correction.inside {
+            // Not misspelt: no word begins with it, and words have it in
+            // them. All of those were searched for; these are some.
+            eprintln!(
+                "note: no word begins with \"{}\"; showing the words that have it in them, such as {used}",
+                correction.typed,
+            );
+        } else {
+            eprintln!(
+                "note: nothing found for \"{}\"; showing results for {used}",
+                correction.typed,
+            );
+        }
     }
 
     let color = match args.color {
@@ -1402,14 +1425,20 @@ fn cmd_search(paths: DataPaths, args: SearchArgs) -> CmdResult {
     };
     let palette = Palette::new(color);
     let stdout = std::io::stdout();
-    let mut out = std::io::BufWriter::new(anstream::AutoStream::new(
-        stdout.lock(),
-        if color {
-            anstream::ColorChoice::Always
-        } else {
-            anstream::ColorChoice::Never
-        },
-    ));
+    // Paths ended by a NUL go out as they are: what takes the colours out
+    // of the output takes every control character out, the NUL with them.
+    let mut out: Box<dyn Write> = if args.print0 {
+        Box::new(std::io::BufWriter::new(stdout.lock()))
+    } else {
+        Box::new(std::io::BufWriter::new(anstream::AutoStream::new(
+            stdout.lock(),
+            if color {
+                anstream::ColorChoice::Always
+            } else {
+                anstream::ColorChoice::Never
+            },
+        )))
+    };
 
     let limit = if args.limit == 0 {
         usize::MAX
@@ -1417,6 +1446,7 @@ fn cmd_search(paths: DataPaths, args: SearchArgs) -> CmdResult {
         args.limit
     };
     let shown = results.hits.len().min(limit);
+    let paths_only = args.paths_only || args.print0;
     let print = |out: &mut dyn Write| -> std::io::Result<()> {
         for hit in results.hits.iter().take(limit) {
             let Some(info) = engine.entry(hit.id) else {
@@ -1427,7 +1457,7 @@ fn cmd_search(paths: DataPaths, args: SearchArgs) -> CmdResult {
             // page each is on.
             let mut lines = Vec::new();
             let mut pages: Vec<Option<usize>> = Vec::new();
-            if hit.content_match() && args.max_lines > 0 && !args.paths_only {
+            if hit.content_match() && args.max_lines > 0 && !paths_only {
                 if let Some(p) = engine.preview(&results.plan, hit.id, 8 << 20, 2000) {
                     lines = match_lines(&p.text, &p.highlights, args.max_lines, 240);
                     let paged = info.kind == Some(ContentKind::Pdf) || !p.page_starts.is_empty();
@@ -1462,7 +1492,11 @@ fn cmd_search(paths: DataPaths, args: SearchArgs) -> CmdResult {
                 writeln!(out, "{object}")?;
                 continue;
             }
-            if args.paths_only {
+            if args.print0 {
+                write!(out, "{path}\0")?;
+                continue;
+            }
+            if paths_only {
                 writeln!(out, "{path}")?;
                 continue;
             }
@@ -1503,7 +1537,7 @@ fn cmd_search(paths: DataPaths, args: SearchArgs) -> CmdResult {
                 writeln!(out)?;
             }
         }
-        if !args.json && !args.paths_only {
+        if !args.json && !paths_only {
             let mut summary = format!(
                 "{} result{} ({} by name, {} by content) in {:.1} ms",
                 format_count(results.hits.len() as u64),

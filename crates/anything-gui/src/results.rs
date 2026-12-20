@@ -138,6 +138,12 @@ pub enum RowAction {
     ChooseProgram,
     /// Show this row's file where it is kept.
     Reveal(usize),
+    /// Search in this folder.
+    SearchIn(String),
+    /// Open a terminal where this row's file is.
+    Terminal(usize),
+    /// Give the one selected file another name.
+    Rename,
     /// Put the files themselves on the clipboard.
     CopyFiles,
     CopyPaths,
@@ -822,6 +828,33 @@ impl ResultsView {
             command("Enter"),
             RowAction::Reveal(index),
         );
+        // What one result alone is asked: where it is, and its name.
+        if let (false, Some(info)) = (many, info) {
+            let (folder, label) = if info.info.is_dir {
+                (Some(info.path.as_str()), "Search in this folder")
+            } else {
+                (
+                    split_path(&info.path).map(|(folder, _)| folder),
+                    "Search in its folder",
+                )
+            };
+            if let Some(folder) = folder {
+                item(
+                    ui,
+                    actions,
+                    label,
+                    None,
+                    RowAction::SearchIn(folder.to_string()),
+                );
+            }
+            item(
+                ui,
+                actions,
+                platform::OPEN_TERMINAL,
+                None,
+                RowAction::Terminal(index),
+            );
+        }
         ui.separator();
         item(
             ui,
@@ -849,6 +882,15 @@ impl ResultsView {
             RowAction::CopyNames,
         );
         ui.separator();
+        if !many {
+            item(
+                ui,
+                actions,
+                "Rename\u{2026}",
+                Some("F2".into()),
+                RowAction::Rename,
+            );
+        }
         let trash = if many {
             format!("{} ({count} items)", platform::MOVE_TO_TRASH)
         } else {

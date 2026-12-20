@@ -899,6 +899,15 @@ impl Engine {
         )
     }
 
+    /// The extensions of the files in the index with how many files have
+    /// each, the most common first: what there is to choose from after
+    /// `ext:`. `None` if the list of files is being changed at this
+    /// moment; whoever draws a window does not wait for that.
+    pub fn extension_counts(&self) -> Option<Vec<(String, usize)>> {
+        let table = self.shared.table.try_read_for(Duration::from_millis(20))?;
+        Some(table.extension_counts())
+    }
+
     /// Details of an entry, by id. `None` if it no longer exists.
     pub fn entry(&self, id: u64) -> Option<EntryInfo> {
         let table = self.shared.table.read();

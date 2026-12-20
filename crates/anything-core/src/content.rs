@@ -421,6 +421,10 @@ pub struct ContentHit {
     pub score: f32,
 }
 
+/// A word of the document text, as it is in the index, and the number of
+/// documents of one index segment that it occurs in.
+pub type TermCount = (Vec<u8>, u32);
+
 pub struct ContentIndex {
     dir: PathBuf,
     index: Index,
@@ -777,6 +781,38 @@ impl ContentIndex {
             }
         }
         Ok(())
+    }
+
+    /// Every word of the document text that `automaton` accepts, with the
+    /// number of documents it occurs in; once for each index segment that
+    /// has it. As [`ContentIndex::visit_body_terms`], with the segments
+    /// gone through side by side: for an automaton that can leave no part
+    /// of the dictionary out, and so goes through all of it.
+    pub fn body_terms<A>(&self, automaton: &A) -> Result<Vec<TermCount>>
+    where
+        A: Automaton + Sync,
+        A::State: Clone,
+    {
+        let searcher = self.reader.searcher();
+        let body = self.fields.body;
+        let per_segment: Vec<Result<Vec<TermCount>>> = searcher
+            .segment_readers()
+            .par_iter()
+            .map(|segment| {
+                let inverted = segment.inverted_index(body)?;
+                let mut stream = inverted.terms().search(automaton).into_stream()?;
+                let mut found = Vec::new();
+                while stream.advance() {
+                    found.push((stream.key().to_vec(), stream.value().doc_freq));
+                }
+                Ok(found)
+            })
+            .collect();
+        let mut all = Vec::new();
+        for found in per_segment {
+            all.append(&mut found?);
+        }
+        Ok(all)
     }
 
     /// How often `word` (or, with `prefix`, any word starting with it)

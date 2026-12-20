@@ -177,7 +177,10 @@ system. Under X11 the window also asks for the X11 half of the keyboard
 library (`libxkbcommon-x11`), which a desktop can be without, and for the
 libraries for the pointer and for input devices. The `.deb` package
 recommends them; the AppImage has them in it, and uses its own only where
-the system has none. The programs are built on Ubuntu 22.04 and so run
+the system has none. Where the keyboard library is missing all the same —
+after `install.sh`, or a build from source — Anything says so when it is
+started, and which package brings it (`libxkbcommon-x11-0` on Debian and
+Ubuntu, `libxkbcommon-x11` on Fedora and Arch). The programs are built on Ubuntu 22.04 and so run
 where the C library is that one's or newer (glibc 2.35, in distributions
 since 2022), and not where it is another, as on Alpine.
 
@@ -272,6 +275,10 @@ Then just type.
 
 Words match from their beginning while you type (`repo` finds `report`), and
 matching ignores upper and lower case and accents (`resume` finds `Résumé`).
+In a file name a word may be anywhere (`port` finds `report.txt`); in the
+text of files it is the beginning of a word, and a word that begins none
+is looked for inside words when the search finds nothing otherwise (see
+[Words inside words](#words-inside-words)).
 The buttons next to the search box change that:
 
 - **Everything ▾** — narrow the search down to a kind of file; see
@@ -295,6 +302,17 @@ what was meant anyway; each alternative is one word or one filter, so
 A filter and its value are written without a space between them:
 `type:video`, not `type: video`, which looks for the word "video".
 Anything says so when it sees the one where the other was likely meant.
+
+None of this has to be remembered. **`F1`**, or the **?** next to the
+settings, shows the words, the filters and the keys on one sheet in the
+window; a click on an example there searches for it. And while a value is
+typed after `type:` or `ext:`, a list under the search box shows what can
+be written there: the kinds of files for `type:` (other words for them
+lead to them: `pic` to `image`), and for `ext:` the extensions that your
+files have, the most common first, each with the number of files that
+have it. `Tab` writes out the first of the list, a click any of it; typing
+on narrows the list and `Esc` puts it away. The arrow keys and `Enter`
+stay with the results while it is there.
 
 ### Searching in a folder
 
@@ -448,6 +466,18 @@ Right-click for what can be done with the selection, or use the keys:
   **Open with…** shows the system's own dialog for choosing.
 - **Show in folder** (`Ctrl+Enter`) opens the file manager with the file
   selected.
+- **Search in this folder** (for a file, **Search in its folder**) writes
+  the folder into the search box as `in:` with its path, ready for what
+  to look for there; until more is typed, it lists everything in the
+  folder. See [Searching in a folder](#searching-in-a-folder).
+- **Open terminal here** (**Open in Terminal** on Windows) opens a
+  terminal in the folder, or in the folder of the file: Windows Terminal
+  where it is installed and the command prompt otherwise; Terminal on a
+  Mac; on Linux the terminal named in the environment variable
+  `TERMINAL`, else `xdg-terminal-exec`, the terminal of the desktop
+  (GNOME, KDE, Xfce, MATE, Cinnamon, LXQt, LXDE, Pantheon, COSMIC,
+  Deepin), `x-terminal-emulator`, and then whichever of the common ones
+  is installed.
 - **Copy** (`Ctrl+C`) puts the files themselves on the clipboard, to paste
   them into a folder, a letter or a chat — a copy, as from the file
   manager. (With text selected in the preview, or in the search box while
@@ -460,6 +490,10 @@ Right-click for what can be done with the selection, or use the keys:
   neither.
 - **Copy full path** (`Ctrl+Shift+C`) and **Copy name** copy text, one line
   for each selected file.
+- **Rename…** (`F2`) asks for another name for the one selected file or
+  folder, with the name marked up to its extension. It stays in its
+  folder; a name that another file there has is refused, and nothing is
+  ever replaced. The index hears of the new name at once.
 - **Move to trash** (to the Recycle Bin on Windows) always asks first, and
   has no key of its own. The files can be put back from there. On Linux a
   file on a drive that has no trash of its own cannot be moved to one;
@@ -537,6 +571,28 @@ Select a result, and the pane on the right shows what was found in it.
   viewer shows the document from its beginning — as does every viewer on a
   Mac, where Preview cannot be told a page.
 
+### Words inside words
+
+In the text of files a word is looked for at the beginning of words. That
+is what lets a search keep up with typing in an index of any size, and it
+is nearly always what is meant; but `accountbalance` is no beginning of
+`fetchAccountBalance`, and `versicher` none of `Krankenversicherung`.
+
+So when a search finds nothing, and a word in it is the beginning of no
+word in any file, Anything looks for the words that have it *in* them and
+searches for those: a line above the results says "No word begins with
+accountbalance — showing the words that have it in them, such as
+fetchaccountbalance". This comes before the correction of misspelt words,
+and under the same conditions: words of four letters or more, not in
+quotes, not with **Aa** or **“ab”** on, and not where the correction is
+switched off in the settings.
+
+A search that finds something is shown as it is, and not added to: `balance`
+lists the files with words that begin with it, and not those with
+`AccountBalance` as well. `*balance*` asks for the inside of words whatever
+else is found. (File names need none of this: there a word is found
+wherever it is in the name.)
+
 ### Misspelt words
 
 When a search finds nothing, Anything looks for the misspelt word and tries
@@ -607,6 +663,8 @@ instead (the settings window shows the exact command and copies it for you).
 | drag with the mouse | take the result, or the selection it is part of, to another program |
 | `Ctrl+C` | copy the selected files themselves |
 | `Ctrl+Shift+C` | copy their full paths |
+| `F2` | rename the selected file or folder |
+| `Tab` | after `type:` or `ext:`, write out the first of the list under the search box |
 | `↑` in the search box, or `Alt+↓` | recent and saved searches |
 | `Ctrl+D` | save the search, or no longer |
 | `F3` / `Shift+F3` | next / previous match in the preview |
@@ -616,6 +674,7 @@ instead (the settings window shows the exact command and copies it for you).
 | `Esc` | clear the search; in an empty box, put the window away |
 | `F5` | check all folders for changes now |
 | `Ctrl+,` | settings |
+| `F1` | how to search: the words, the filters and these keys |
 | `Ctrl+Q` | quit |
 
 Right-click a result for these and more (see
@@ -1135,6 +1194,7 @@ anything-cli search -c '"net revenue"' ext:pdf   # contents only, an exact phras
 anything-cli search -n -- '*.xlsx' -draft    # names only; `--` lets a term start with `-`
 anything-cli search budget --json            # machine-readable output
 anything-cli search budget -p | xargs -d '\n' ls -l   # paths only, for scripts
+anything-cli search budget -0 | xargs -0 ls -l   # the same with a NUL after each path: safe for any file name
 anything-cli search holiday in:video ext:avi  # only in folders named like that (and the folders in them)
 anything-cli search holiday in:/mnt/video ext:avi   # in one folder only, by its path
 anything-cli search 'type:audio;video' 'ext:!wav' -- -draft   # several kinds, all but one extension
@@ -1161,8 +1221,10 @@ anything-cli syntax                          # the search syntax
 `search` exits with status 1 when nothing was found, so it can be used in
 shell conditions. Useful options: `--filter`, `--limit`,
 `--sort name|path|size|modified|type`, `--reverse`, `--case-sensitive`,
-`--word`, `--regex`, `--exact` (no correction of misspelt words),
-`--max-lines`. Matches are shown with their line number, or with their page
+`--word`, `--regex`, `--exact` (no correction of misspelt words, and no
+looking inside words), `--max-lines`, `-0`/`--print0` (paths only, each
+ended by a NUL character and not a new line: a path can hold a new line,
+and `xargs -0` takes them apart all the same). Matches are shown with their line number, or with their page
 (`p. 12`) in documents that have pages. Notes about corrected words and
 suggested spellings go to standard error, so they never end up in piped
 output.

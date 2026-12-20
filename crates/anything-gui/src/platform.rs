@@ -39,6 +39,59 @@ pub const TRASH: &str = if cfg!(windows) {
     "the trash"
 };
 
+/// What opening a terminal in a folder is called here.
+pub const OPEN_TERMINAL: &str = if cfg!(windows) {
+    "Open in Terminal"
+} else {
+    "Open terminal here"
+};
+
+/// The library that the window toolkit reads the keyboard of an X11
+/// display with, by the names under which it asks for it. It is no part of
+/// X11 itself and not every system has it; without it the toolkit ends the
+/// program the moment it makes a window.
+#[cfg(all(unix, not(target_os = "macos")))]
+const X11_KEYBOARD: [&str; 2] = ["libxkbcommon-x11.so.0", "libxkbcommon-x11.so"];
+
+/// Is the window going to be an X11 window, and the library for its
+/// keyboard not there? `variable` is the environment and `has` says
+/// whether a library can be loaded. (The toolkit takes Wayland where the
+/// environment names a Wayland display, and X11 where it names an X11
+/// display only; an empty name is no name.)
+#[cfg(all(unix, not(target_os = "macos")))]
+fn x11_keyboard_is_missing(
+    variable: impl Fn(&str) -> Option<String>,
+    has: impl Fn(&str) -> bool,
+) -> bool {
+    let named = |name: &str| variable(name).is_some_and(|value| !value.is_empty());
+    let wayland = named("WAYLAND_DISPLAY") || named("WAYLAND_SOCKET");
+    !wayland && named("DISPLAY") && !X11_KEYBOARD.iter().any(|library| has(library))
+}
+
+/// What the system lacks that the window cannot be made without, as words
+/// for the person at the computer: what is missing, and how to get it. To
+/// be asked before the window is made, and after the libraries that came
+/// along in an AppImage were loaded.
+pub fn missing_for_the_window() -> Option<String> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if x11_keyboard_is_missing(
+        |name| std::env::var(name).ok(),
+        crate::appimage::has_library,
+    ) {
+        return Some(
+            "Anything cannot make its window: the library libxkbcommon-x11 is not \
+             installed. It is needed for the keyboard on an X11 display.\n\n\
+             Install it and start Anything again:\n\n\
+             Debian, Ubuntu, Mint:  sudo apt install libxkbcommon-x11-0\n\
+             Fedora:  sudo dnf install libxkbcommon-x11\n\
+             Arch:  sudo pacman -S libxkbcommon-x11\n\
+             openSUSE:  sudo zypper install libxkbcommon-x11-0"
+                .to_string(),
+        );
+    }
+    None
+}
+
 /// Open a file or folder with the application registered for it.
 pub fn open_path(path: &str) -> Result<(), String> {
     if !Path::new(path).exists() {
@@ -147,6 +200,275 @@ fn reveal_existing(path: &str) -> Result<(), String> {
         Path::new(path).parent().unwrap_or(Path::new("/"))
     };
     open_folder(target)
+}
+
+/// Open a terminal in this folder, or in the folder of this file.
+pub fn open_terminal(path: &str) -> Result<(), String> {
+    let place = Path::new(path);
+    let folder = if place.is_dir() {
+        place
+    } else {
+        match place.parent() {
+            Some(folder) if folder.is_dir() => folder,
+            _ => return Err(format!("{path} no longer exists")),
+        }
+    };
+    terminal_in(folder)
+}
+
+#[cfg(windows)]
+fn terminal_in(folder: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    // A window of its own for it, whether or not this program has one.
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    // Windows Terminal, where it is installed. A `;` ends a command for
+    // it, unless a backslash is before it.
+    let named = folder.to_string_lossy().replace(';', "\\;");
+    if Command::new("wt.exe").arg("-d").arg(named).spawn().is_ok() {
+        return Ok(());
+    }
+    Command::new("cmd.exe")
+        .current_dir(folder)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| {
+            log::warn!("cannot open a terminal in {}: {e}", folder.display());
+            "Cannot open a terminal".to_string()
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn terminal_in(folder: &Path) -> Result<(), String> {
+    Command::new("open")
+        .args(["-a", "Terminal"])
+        .arg(folder)
+        .spawn()
+        .map(reap)
+        .map_err(|e| {
+            log::warn!("cannot open a terminal in {}: {e}", folder.display());
+            "Cannot open a terminal".to_string()
+        })
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn terminal_in(folder: &Path) -> Result<(), String> {
+    let chosen = std::env::var("TERMINAL").ok();
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let folder_text = folder.to_string_lossy();
+    if start_first(
+        &terminals(chosen.as_deref(), &desktop, &folder_text),
+        folder,
+    ) {
+        Ok(())
+    } else {
+        Err("Cannot find a terminal to open. Name yours in the variable TERMINAL.".to_string())
+    }
+}
+
+/// The terminals to try in `folder`, the likeliest first: each a program
+/// and what to start it with. Every one is started in the folder; the
+/// ones that are known to are also told the folder, for where a terminal
+/// that runs already opens the window and has a folder of its own.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn terminals(chosen: Option<&str>, desktop: &str, folder: &str) -> Vec<Vec<String>> {
+    let equals = |program: &str, option: &str| vec![program.into(), format!("{option}={folder}")];
+    let apart = |program: &str, option: &str| vec![program.into(), option.into(), folder.into()];
+    let alone = |program: &str| vec![program.to_string()];
+    let gnome = || {
+        vec![
+            vec![
+                "ptyxis".into(),
+                "--new-window".into(),
+                format!("--working-directory={folder}"),
+            ],
+            equals("kgx", "--working-directory"),
+            equals("gnome-terminal", "--working-directory"),
+        ]
+    };
+    let mut list: Vec<Vec<String>> = Vec::new();
+    // What the person said they use, then what the desktop says they use.
+    if let Some(chosen) = chosen {
+        let words: Vec<String> = chosen.split_whitespace().map(str::to_string).collect();
+        if !words.is_empty() {
+            list.push(words);
+        }
+    }
+    list.push(alone("xdg-terminal-exec"));
+    // The terminal that belongs to the desktop.
+    for part in desktop.split(':') {
+        match part.to_ascii_lowercase().as_str() {
+            "gnome" | "unity" | "budgie" => list.extend(gnome()),
+            "kde" => list.push(apart("konsole", "--workdir")),
+            "xfce" => list.push(equals("xfce4-terminal", "--working-directory")),
+            "mate" => list.push(equals("mate-terminal", "--working-directory")),
+            "x-cinnamon" | "cinnamon" => list.push(equals("gnome-terminal", "--working-directory")),
+            "lxqt" => list.push(apart("qterminal", "--workdir")),
+            "lxde" => list.push(equals("lxterminal", "--working-directory")),
+            "pantheon" => list.push(equals("io.elementary.terminal", "--working-directory")),
+            "cosmic" => list.push(alone("cosmic-term")),
+            "deepin" | "dde" => list.push(apart("deepin-terminal", "--work-directory")),
+            _ => {}
+        }
+    }
+    // The one the system was told to use (Debian and its relatives).
+    list.push(alone("x-terminal-emulator"));
+    // Whichever is there.
+    list.extend(gnome());
+    list.extend([
+        apart("konsole", "--workdir"),
+        equals("xfce4-terminal", "--working-directory"),
+        equals("mate-terminal", "--working-directory"),
+        apart("qterminal", "--workdir"),
+        equals("lxterminal", "--working-directory"),
+        equals("tilix", "--working-directory"),
+        equals("terminator", "--working-directory"),
+        apart("alacritty", "--working-directory"),
+        apart("kitty", "--directory"),
+        equals("foot", "--working-directory"),
+        vec![
+            "wezterm".into(),
+            "start".into(),
+            "--cwd".into(),
+            folder.into(),
+        ],
+        alone("cosmic-term"),
+        alone("xterm"),
+    ]);
+    let mut seen = HashSet::new();
+    list.retain(|command| seen.insert(command[0].clone()));
+    list
+}
+
+/// Start the first of these programs that there is, in `folder`. One that
+/// ends at once and unhappily is taken for not there: it did not open
+/// anything. `false` if none started.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn start_first(commands: &[Vec<String>], folder: &Path) -> bool {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    for command in commands {
+        let Some((program, arguments)) = command.split_first() else {
+            continue;
+        };
+        let started = Command::new(program)
+            .args(arguments)
+            .current_dir(folder)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(mut child) = started else {
+            continue;
+        };
+        let until = Instant::now() + Duration::from_millis(400);
+        let failed = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break !status.success(),
+                Ok(None) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => break false,
+            }
+        };
+        if failed {
+            log::debug!("{program} did not open a terminal");
+            continue;
+        }
+        reap(child);
+        return true;
+    }
+    false
+}
+
+/// Wait for a program that was started to end, somewhere it holds nothing
+/// up: one that nobody waits for stays in the list of processes, dead, for
+/// as long as this program runs.
+#[cfg(unix)]
+fn reap(mut child: std::process::Child) {
+    let waiting = std::thread::Builder::new().name("reap".into());
+    let _ = waiting.spawn(move || {
+        let _ = child.wait();
+    });
+}
+
+/// Why a file cannot have this name, if it cannot.
+pub fn name_problem(name: &str) -> Option<&'static str> {
+    if name.trim().is_empty() {
+        return Some("A name is needed");
+    }
+    if name == "." || name == ".." {
+        return Some("This name stands for a folder already");
+    }
+    if name.contains('/') {
+        return Some("A name cannot have a / in it");
+    }
+    if name.chars().any(char::is_control) {
+        return Some("A name cannot have such a character in it");
+    }
+    if cfg!(windows) {
+        if name.contains(['\\', ':', '*', '?', '"', '<', '>', '|']) {
+            return Some("A name cannot have any of \\ : * ? \" < > | in it");
+        }
+        if name.ends_with(['.', ' ']) {
+            return Some("A name cannot end with a dot or a space");
+        }
+    }
+    None
+}
+
+/// Give a file or folder another name in the folder it is in. Returns the
+/// path it has from then on. Nothing that is there already is replaced.
+pub fn rename(path: &str, new_name: &str) -> Result<String, String> {
+    if let Some(problem) = name_problem(new_name) {
+        return Err(problem.to_string());
+    }
+    let Some((folder, old_name)) = anything_core::table::split_path(path) else {
+        return Err(format!("{path} cannot be renamed"));
+    };
+    // A link is renamed itself, and not what it points to; one that
+    // points nowhere exists all the same.
+    let Ok(here) = std::fs::symlink_metadata(path) else {
+        return Err(format!("{path} no longer exists"));
+    };
+    if old_name == new_name {
+        return Ok(path.to_string());
+    }
+    let target = anything_core::table::join_path(folder, new_name);
+    if let Ok(there) = std::fs::symlink_metadata(&target) {
+        // The same file under its new name: where capital and small
+        // letters are one, and only they were changed.
+        if !same_entry(&here, &there, old_name, new_name) {
+            return Err(format!(
+                "There is a {} named {new_name} in this folder already",
+                if there.is_dir() { "folder" } else { "file" }
+            ));
+        }
+    }
+    std::fs::rename(path, &target).map_err(|e| {
+        log::warn!("cannot rename {path} to {new_name}: {e}");
+        match e.kind() {
+            std::io::ErrorKind::PermissionDenied => {
+                format!("Cannot rename {old_name}: you may not change this folder")
+            }
+            _ => format!("Cannot rename {old_name}: {e}"),
+        }
+    })?;
+    Ok(target)
+}
+
+/// Are these two one entry of a folder, found under two names?
+#[cfg(unix)]
+fn same_entry(here: &std::fs::Metadata, there: &std::fs::Metadata, _: &str, _: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    here.dev() == there.dev() && here.ino() == there.ino()
+}
+
+/// Are these two one entry of a folder, found under two names? Here that
+/// is told by the names: they differ in nothing but capital letters.
+#[cfg(not(unix))]
+fn same_entry(_: &std::fs::Metadata, _: &std::fs::Metadata, old: &str, new: &str) -> bool {
+    old.to_lowercase() == new.to_lowercase()
 }
 
 /// Put files on the clipboard, as copying them in the file manager does:
@@ -357,6 +679,227 @@ mod tests {
         let left = outermost(&many);
         assert_eq!(left.len(), 200_000 - 400 + 1);
         assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn the_keyboard_library_is_missed_only_where_the_window_needs_it() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+            }
+        };
+        let none = |_: &str| false;
+        let all = |_: &str| true;
+        // An X11 display and no library: the window cannot be made.
+        assert!(x11_keyboard_is_missing(env(&[("DISPLAY", ":0")]), none));
+        assert!(!x11_keyboard_is_missing(env(&[("DISPLAY", ":0")]), all));
+        // Under either of its names.
+        for name in X11_KEYBOARD {
+            let only = |library: &str| library == name;
+            assert!(!x11_keyboard_is_missing(env(&[("DISPLAY", ":0")]), only));
+        }
+        // A Wayland display does without it, whether or not X11 programs
+        // can run there too.
+        let wayland = &[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")];
+        assert!(!x11_keyboard_is_missing(env(wayland), none));
+        assert!(!x11_keyboard_is_missing(
+            env(&[("WAYLAND_SOCKET", "5")]),
+            none
+        ));
+        // An empty name is no display.
+        let empty = &[("WAYLAND_DISPLAY", ""), ("DISPLAY", ":1")];
+        assert!(x11_keyboard_is_missing(env(empty), none));
+        // No display at all: that is for the toolkit to say.
+        assert!(!x11_keyboard_is_missing(env(&[]), none));
+        assert!(!x11_keyboard_is_missing(env(&[("DISPLAY", "")]), none));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn the_terminal_that_was_named_is_tried_before_the_desktops_and_any_other() {
+        let programs = |chosen: Option<&str>, desktop: &str| -> Vec<String> {
+            terminals(chosen, desktop, "/home/me/my docs")
+                .into_iter()
+                .map(|command| command[0].clone())
+                .collect()
+        };
+        let gnome = programs(None, "ubuntu:GNOME");
+        assert_eq!(
+            gnome[..5],
+            [
+                "xdg-terminal-exec",
+                "ptyxis",
+                "kgx",
+                "gnome-terminal",
+                "x-terminal-emulator"
+            ]
+        );
+        let kde = programs(Some("kitty --single-instance"), "KDE");
+        assert_eq!(kde[..3], ["kitty", "xdg-terminal-exec", "konsole"]);
+        // None is tried twice, and the last resort is always there.
+        for list in [
+            &gnome,
+            &kde,
+            &programs(None, ""),
+            &programs(Some("  "), "X"),
+        ] {
+            let once: HashSet<&String> = list.iter().collect();
+            assert_eq!(once.len(), list.len(), "{list:?}");
+            assert_eq!(list.last().map(String::as_str), Some("xterm"));
+        }
+        // The folder is one argument, with whatever is in its name.
+        let commands = terminals(Some("kitty --single-instance"), "KDE", "/home/me/my docs");
+        assert_eq!(commands[0], ["kitty", "--single-instance"]);
+        let konsole = commands.iter().find(|c| c[0] == "konsole").unwrap();
+        assert_eq!(konsole[1..], ["--workdir", "/home/me/my docs"]);
+        let gnome = commands.iter().find(|c| c[0] == "gnome-terminal").unwrap();
+        assert_eq!(gnome[1..], ["--working-directory=/home/me/my docs"]);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_terminal_starts_in_the_folder_and_one_that_fails_is_passed_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let folder = root.join("my folder");
+        std::fs::create_dir(&folder).unwrap();
+        let script = |name: &str, body: &str| -> String {
+            let file = root.join(name);
+            std::fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            file.to_str().unwrap().to_string()
+        };
+        let note = root.join("where.txt");
+        let good = script(
+            "terminal",
+            &format!(
+                "pwd > '{}'; echo \"$1\" >> '{}'",
+                note.display(),
+                note.display()
+            ),
+        );
+        let broken = script("broken", "exit 3");
+        let commands = vec![
+            vec![root.join("not-there").to_str().unwrap().to_string()],
+            vec![broken],
+            vec![good, "an argument".to_string()],
+        ];
+        assert!(start_first(&commands, &folder));
+        // It is not waited for: give it a moment to write.
+        let mut said = String::new();
+        for _ in 0..200 {
+            said = std::fs::read_to_string(&note).unwrap_or_default();
+            if said.lines().count() == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(said, format!("{}\nan argument\n", folder.display()));
+        // Nothing that starts: said so.
+        assert!(!start_first(&commands[..2], &folder));
+        assert!(!start_first(&[], &folder));
+        // A file's terminal is that of its folder; what is gone has none.
+        let gone = folder.join("deep").join("gone.txt");
+        assert!(open_terminal(gone.to_str().unwrap())
+            .unwrap_err()
+            .contains("no longer exists"));
+    }
+
+    #[test]
+    fn names_that_no_file_can_have_are_told() {
+        for good in ["letter.txt", ".hidden", "a b", "naïve – 2.pdf", "..."] {
+            if cfg!(windows) && good == "..." {
+                continue;
+            }
+            assert_eq!(name_problem(good), None, "{good}");
+        }
+        for bad in ["", "   ", ".", "..", "a/b", "a\nb", "tab\there"] {
+            assert!(name_problem(bad).is_some(), "{bad:?}");
+        }
+        if cfg!(windows) {
+            for bad in ["a\\b", "a:b", "what?", "a*", "end.", "end "] {
+                assert!(name_problem(bad).is_some(), "{bad:?}");
+            }
+        } else {
+            assert_eq!(name_problem("what?: a*"), None);
+        }
+    }
+
+    #[test]
+    fn a_file_is_renamed_where_it_is_and_nothing_is_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let path = |name: &str| root.join(name).to_str().unwrap().to_string();
+        std::fs::write(path("draft.txt"), "the letter").unwrap();
+        std::fs::write(path("other.txt"), "another").unwrap();
+        std::fs::create_dir(path("folder")).unwrap();
+        std::fs::write(root.join("folder").join("inside.txt"), "in it").unwrap();
+
+        assert_eq!(
+            rename(&path("draft.txt"), "letter.txt"),
+            Ok(path("letter.txt"))
+        );
+        assert!(!root.join("draft.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(path("letter.txt")).unwrap(),
+            "the letter"
+        );
+        // The name it has: nothing to do, and nothing wrong.
+        assert_eq!(
+            rename(&path("letter.txt"), "letter.txt"),
+            Ok(path("letter.txt"))
+        );
+
+        // A name that is taken, by a file or by a folder: both stay.
+        let taken = rename(&path("letter.txt"), "other.txt").unwrap_err();
+        assert!(taken.contains("a file named other.txt"), "{taken}");
+        let taken = rename(&path("letter.txt"), "folder").unwrap_err();
+        assert!(taken.contains("a folder named folder"), "{taken}");
+        assert_eq!(
+            std::fs::read_to_string(path("letter.txt")).unwrap(),
+            "the letter"
+        );
+        assert_eq!(
+            std::fs::read_to_string(path("other.txt")).unwrap(),
+            "another"
+        );
+
+        // Only its capital letters: the same file, wherever those count
+        // and wherever they do not.
+        assert_eq!(
+            rename(&path("letter.txt"), "Letter.TXT"),
+            Ok(path("Letter.TXT"))
+        );
+        let names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"Letter.TXT".to_string()), "{names:?}");
+        assert!(!names.contains(&"letter.txt".to_string()), "{names:?}");
+
+        // A folder goes with what is in it.
+        assert_eq!(rename(&path("folder"), "papers"), Ok(path("papers")));
+        assert!(root.join("papers").join("inside.txt").exists());
+
+        // No name, a name with a folder in it, a file that is gone.
+        assert!(rename(&path("other.txt"), " ").is_err());
+        assert!(rename(&path("other.txt"), "papers/other.txt").is_err());
+        assert!(root.join("other.txt").exists());
+        let gone = rename(&path("gone.txt"), "back.txt").unwrap_err();
+        assert!(gone.contains("no longer exists"), "{gone}");
+
+        // A link is renamed itself, also one that points nowhere.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("nowhere", root.join("link")).unwrap();
+            assert_eq!(rename(&path("link"), "pointer"), Ok(path("pointer")));
+            assert!(std::fs::symlink_metadata(root.join("pointer")).is_ok());
+        }
     }
 
     /// The tests below change what belongs to the person at the computer:

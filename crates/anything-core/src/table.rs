@@ -365,6 +365,29 @@ impl FileTable {
         self.ext_table.lookup(ext_lower)
     }
 
+    /// The extensions that files here have, lower-case and without the
+    /// dot, each with how many files have it: the most common first, and
+    /// those of as many files in the order of the alphabet. Folders are
+    /// not counted, nor are files without an extension.
+    pub fn extension_counts(&self) -> Vec<(String, usize)> {
+        let mut counts = vec![0usize; self.ext_table.list.len()];
+        for idx in 0..self.len() as u32 {
+            if self.is_live(idx) && !self.is_dir(idx) {
+                counts[self.exts[idx as usize] as usize] += 1;
+            }
+        }
+        let mut found: Vec<(String, usize)> = self
+            .ext_table
+            .list
+            .iter()
+            .zip(counts)
+            .filter(|(ext, count)| !ext.is_empty() && *count > 0)
+            .map(|(ext, count)| (ext.to_string(), count))
+            .collect();
+        found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        found
+    }
+
     /// Category of every interned extension, indexed by extension id.
     pub fn ext_categories(&self) -> &[Category] {
         &self.ext_table.cats
@@ -1637,6 +1660,31 @@ mod tests {
         assert_eq!(t.ext_str(pdf), "pdf");
         assert_eq!(t.index_of_id(t.id(pdf)), Some(pdf));
         assert_eq!(t.index_of_id(9999), None);
+    }
+
+    #[test]
+    fn extensions_are_counted_by_their_files() {
+        let (mut t, root) = sample();
+        put(&mut t, root, "more notes.TXT", text(5, 5));
+        put(&mut t, root, "again.txt", text(5, 5));
+        put(&mut t, root, "Makefile", text(5, 5));
+        // A folder with a dot in its name is no file of that extension.
+        put(&mut t, root, "old.txt", DIR);
+        let counts = |t: &FileTable| -> Vec<(String, usize)> { t.extension_counts() };
+        let named = |list: &[(&str, usize)]| -> Vec<(String, usize)> {
+            list.iter().map(|(ext, n)| (ext.to_string(), *n)).collect()
+        };
+        assert_eq!(
+            counts(&t),
+            named(&[("txt", 3), ("docx", 1), ("pdf", 1), ("xlsx", 1)])
+        );
+        // What is gone is not counted, and an extension that no file has
+        // any more is not named.
+        let pdf = t.find(root, "Report Final.PDF").unwrap();
+        let mut dropped = Vec::new();
+        t.remove(pdf, &mut dropped);
+        assert_eq!(counts(&t), named(&[("txt", 3), ("docx", 1), ("xlsx", 1)]));
+        assert!(FileTable::new().extension_counts().is_empty());
     }
 
     #[test]

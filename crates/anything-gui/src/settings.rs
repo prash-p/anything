@@ -1312,8 +1312,10 @@ impl SettingsDialog {
         )
         .on_hover_text(
             "A search for \u{201C}recieve\u{201D} that finds nothing shows the \
-             results for \u{201C}receive\u{201D} instead, and says so. Words in \
-             quotes are always searched exactly as typed.",
+             results for \u{201C}receive\u{201D} instead, and says so. A word that \
+             no word in a file begins with is looked for inside words the same \
+             way: \u{201C}balance\u{201D} finds \u{201C}AccountBalance\u{201D}. Words \
+             in quotes are always searched exactly as typed.",
         );
         ui.add_space(4.0);
         let engine = program.engine;
