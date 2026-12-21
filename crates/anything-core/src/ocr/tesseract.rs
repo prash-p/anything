@@ -97,6 +97,9 @@ fn command(exe: &Path) -> Command {
         .stderr(Stdio::piped())
         // One page uses one core; several pages are read side by side.
         .env("OMP_THREAD_LIMIT", "1");
+    // Under an AppImage / sharun wrapper, keep wrapper and bundled library
+    // variables out of the host `tesseract` process.
+    crate::config::clean_appimage_child(&mut command);
     // Reading scans is background work: whatever else the computer is
     // doing comes first.
     #[cfg(windows)]

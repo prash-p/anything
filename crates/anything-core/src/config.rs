@@ -625,6 +625,126 @@ fn image_of(image: Option<PathBuf>, folder: Option<PathBuf>, exe: &Path) -> Opti
     (ours && image.is_absolute() && image.is_file()).then_some(image)
 }
 
+/// Remove AppImage, uruntime, sharun, and cross-libc-dlopen wrapper variables
+/// from an external host command's child environment and restore host `PATH`,
+/// `XDG_CACHE_HOME`, and `XDG_DATA_DIRS`.
+///
+/// This is applied to the child's `Command` rather than removing `APPDIR` from
+/// this process's own `environ`, because under `Anylinux-sharun` the preloaded
+/// `anylinux.so` reads `getenv("APPDIR")` in the parent to clean third-party
+/// spawns (such as `xdg-open`), whereas Rust's `Command` with `pre_exec` mutates
+/// the forked child's `environ` before `execvp`/`execve` runs.
+pub fn clean_appimage_child(command: &mut std::process::Command) {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let appdir = std::env::var_os("APPDIR").or_else(|| std::env::var_os("SHARUN_DIR"));
+        if appdir.is_some() {
+            clean_appimage_command_with(
+                command,
+                appdir.as_deref(),
+                |name| std::env::var_os(name),
+                std::env::vars_os(),
+            );
+        }
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    let _ = command;
+}
+
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn clean_appimage_command_with(
+    command: &mut std::process::Command,
+    appdir: Option<&std::ffi::OsStr>,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) {
+    const ALWAYS_DROP: [&str; 19] = [
+        "APPIMAGE",
+        "APPDIR",
+        "APPOFFSET",
+        "ARGV0",
+        "ARG0",
+        "OWD",
+        "SHARUN_DIR",
+        "SHARUN_BIN_NAME",
+        "URUNTIME",
+        "URUNTIME_DIR",
+        "APPIMAGE_ARCH",
+        "APPIMAGE_UID",
+        "HOST_KERNEL_VERSION",
+        "CROSS_LIBC_DLOPEN_ROOT",
+        "HOST_HOME",
+        "HOST_XDG_CONFIG_HOME",
+        "HOST_XDG_DATA_HOME",
+        "HOST_XDG_CACHE_HOME",
+        "HOST_XDG_STATE_HOME",
+    ];
+    for name in ALWAYS_DROP {
+        command.env_remove(name);
+    }
+
+    if let Some(host_path) = env("HOSTPATH") {
+        if !host_path.is_empty() {
+            command.env("PATH", host_path);
+        }
+        command.env_remove("HOSTPATH");
+    }
+
+    if let Some(host_cache) = env("HOST_XDG_CACHE_HOME") {
+        if !host_cache.is_empty() {
+            command.env("XDG_CACHE_HOME", host_cache);
+        }
+    }
+
+    if let Some(appdir) = appdir.filter(|dir| !dir.is_empty()) {
+        let appdir_str = appdir.to_string_lossy();
+        let appdir_trimmed = appdir_str.trim_end_matches('/');
+        for (key, value) in vars {
+            let key_str = key.to_string_lossy();
+            let val_str = value.to_string_lossy();
+            if key_str == "XDG_DATA_DIRS" {
+                let filtered: Vec<&str> = val_str
+                    .split(':')
+                    .filter(|entry| {
+                        let trimmed = entry.trim_end_matches('/');
+                        trimmed != appdir_trimmed
+                            && !trimmed.starts_with(&format!("{appdir_trimmed}/"))
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    command.env_remove(&key);
+                } else {
+                    command.env(&key, filtered.join(":"));
+                }
+            } else if !appdir_trimmed.is_empty()
+                && val_str.contains(appdir_trimmed)
+                && matches!(
+                    key_str.as_ref(),
+                    "GCONV_PATH"
+                        | "LOCPATH"
+                        | "TZDIR"
+                        | "TEXTDOMAINDIR"
+                        | "XKB_CONFIG_ROOT"
+                        | "QT_XKB_CONFIG_ROOT"
+                        | "LIBGL_DRIVERS_PATH"
+                        | "LIBVA_DRIVERS_PATH"
+                        | "GBM_BACKENDS_PATH"
+                        | "VK_DRIVER_FILES"
+                        | "__EGL_VENDOR_LIBRARY_DIRS"
+                        | "__EGL_VENDOR_LIBRARY_FILENAMES"
+                        | "OPENSSL_CONF"
+                        | "LD_LIBRARY_PATH"
+                        | "LD_PRELOAD"
+                        | "PATH_MAPPING"
+                        | "PATH_MAPPING_EXCLUDE"
+                )
+            {
+                command.env_remove(&key);
+            }
+        }
+    }
+}
+
 /// Where the index is kept unless the user says otherwise.
 fn default_data_dir(dirs: &directories::ProjectDirs) -> PathBuf {
     if cfg!(target_os = "macos") {
@@ -1288,6 +1408,70 @@ mod tests {
         assert_eq!(
             paths.content_dir(),
             Path::new("portable").join("data").join("content")
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn clean_appimage_command_strips_wrapper_vars_and_restores_host_env() {
+        use std::ffi::OsString;
+        let appdir = "/tmp/.mount_anyth123";
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(
+            "printf '%s|%s|%s|%s|%s|%s|%s|%s' \
+             \"${APPDIR:-}\" \"${APPOFFSET:-}\" \"${SHARUN_DIR:-}\" \
+             \"${GCONV_PATH:-}\" \"${CROSS_LIBC_DLOPEN_ROOT:-}\" \
+             \"$PATH\" \"${XDG_CACHE_HOME:-}\" \"${XDG_DATA_DIRS:-}\"",
+        );
+        let fake_vars = vec![
+            (OsString::from("APPDIR"), OsString::from(appdir)),
+            (OsString::from("APPOFFSET"), OsString::from("12345")),
+            (OsString::from("SHARUN_DIR"), OsString::from(appdir)),
+            (
+                OsString::from("GCONV_PATH"),
+                OsString::from(format!("{appdir}/lib/gconv")),
+            ),
+            (
+                OsString::from("CROSS_LIBC_DLOPEN_ROOT"),
+                OsString::from(appdir),
+            ),
+            (OsString::from("HOSTPATH"), OsString::from("/usr/bin:/bin")),
+            (
+                OsString::from("PATH"),
+                OsString::from(format!("{appdir}/bin:/usr/bin:/bin")),
+            ),
+            (
+                OsString::from("HOST_XDG_CACHE_HOME"),
+                OsString::from("/home/me/.cache"),
+            ),
+            (
+                OsString::from("XDG_CACHE_HOME"),
+                OsString::from("/home/me/.cache/AppImage-Cache"),
+            ),
+            (
+                OsString::from("XDG_DATA_DIRS"),
+                OsString::from(format!("{appdir}/share:/usr/local/share:/usr/share")),
+            ),
+        ];
+        for (k, v) in &fake_vars {
+            cmd.env(k, v);
+        }
+        clean_appimage_command_with(
+            &mut cmd,
+            Some(std::ffi::OsStr::new(appdir)),
+            |name| {
+                fake_vars
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.clone())
+            },
+            fake_vars.clone(),
+        );
+        let output = cmd.output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "|||||/usr/bin:/bin|/home/me/.cache|/usr/local/share:/usr/share"
         );
     }
 }

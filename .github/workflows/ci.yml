@@ -253,17 +253,15 @@ jobs:
             sway grim jq wtype wl-clipboard
           cargo build --locked --config .github/cargo-ci.toml -p anything -p anything-cli
           scripts/linux/window-test.sh target/debug "$RUNNER_TEMP/drag/window"
-      # The AppImage for Linux, put together as a release puts it together
-      # and started the way its user starts it: mounted and unpacking
-      # itself, as the application and as the command line tool, and on a
-      # screen, also as on a system that is without the libraries that the
-      # image brings.
+      # The AnyLinux AppImage for Linux, put together inside the pinned Arch
+      # container as a release puts it together, and started the way its user
+      # starts it: mounted and unpacking itself, as the application and as the
+      # command line tool, on a screen, and inside an Alpine (musl) container.
       - name: The AppImage for Linux
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           sudo apt-get install -y -q --no-install-recommends \
-            squashfs-tools fuse3 desktop-file-utils appstream \
-            libxrender1 libxfixes3 libxcursor1 libxext6 libxi6 libxcb-xkb1 libxkbcommon0 libxkbcommon-x11-0 \
+            fuse3 desktop-file-utils appstream \
             xvfb xdotool libgl1 libgl1-mesa-dri libglx-mesa0
           cargo build --locked --config .github/cargo-ci.toml -p anything -p anything-cli
           image=$(ANYTHING_BIN_DIR=target/debug packaging/linux/appimage.sh "$RUNNER_TEMP/appimage")

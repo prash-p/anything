@@ -284,13 +284,16 @@ pub fn unpack(archive: &Path, into: &Path) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(into);
     std::fs::create_dir_all(into)
         .map_err(|e| format!("{} could not be made ({e})", into.display()))?;
-    let output = Command::new("tar")
+    let mut command = Command::new("tar");
+    command
         .arg("-xzf")
         .arg(archive)
         .arg("-C")
         .arg(into)
         .args(["--strip-components=1", "--no-same-owner"])
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    crate::appimage::clean_child(&mut command);
+    let output = command
         .output()
         .map_err(|e| format!("tar could not be run ({e})"))?;
     if !output.status.success() {
@@ -412,10 +415,13 @@ fn says_version(
     version: Version,
     environment: &[(&str, &str)],
 ) -> Result<(), String> {
-    let output = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .arg("--version")
         .envs(environment.iter().copied())
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    crate::appimage::clean_child(&mut command);
+    let output = command
         .output()
         .map_err(|e| format!("the new version does not start ({e})"))?;
     let said = String::from_utf8_lossy(&output.stdout);
@@ -610,6 +616,7 @@ fn run_script(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    crate::appimage::clean_child(&mut command);
     // A session of its own: the script must outlive this program, also
     // when the terminal that started this program closes.
     // SAFETY: setsid is safe to call between fork and exec.

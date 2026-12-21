@@ -1,24 +1,19 @@
 #!/bin/bash
-# Starts an AppImage of Anything the way its user does, and looks at what
-# is in it, what it does, and what it takes itself for.
+# Starts an AnyLinux AppImage of Anything the way its user does, and looks at
+# what is in it, what it does, and what it takes itself for.
 #
 #   scripts/linux/appimage-test.sh <AppImage> <folder for what the programs said>
 #
 # <AppImage> is what packaging/linux/appimage.sh writes. Everything happens
 # with a home, files, an index and a folder for temporary files of its own.
-# The image is started both ways that an AppImage starts: mounted, which
-# takes FUSE and is left out, and said to be, where this computer has none;
-# and unpacking itself, as it does for its user in such a place. For that
-# the program is started the way it is when its user signs in, in the
-# background, which takes no screen.
+# The image is started both ways that uruntime starts an AppImage: mounted
+# (FUSE or user-namespace mount, skipped only where mounting is unavailable)
+# and unpacking itself (`APPIMAGE_EXTRACT_AND_RUN=1`).
 #
-# Then, where there are Xvfb and xdotool, the image is started on a screen
-# of its own, and has to show its window there: as this computer is, and
-# once more as a computer that is without the X11 half of the keyboard
-# library, which is what the libraries in the image are for. The second
-# time takes the rights to put something in the place of a file of the
-# system for one program (root, or sudo without a password), and is left
-# out, and said to be, without them.
+# Then, where Xvfb and xdotool are available, the image is started on a screen
+# of its own (both normally and with the host's libxkbcommon-x11 hidden).
+# Finally, where Docker is available, it runs in an Alpine Linux (musl)
+# container to verify host-libc independence.
 set -u
 
 image=$(readlink -f "${1:?the AppImage}")
@@ -42,7 +37,6 @@ check() {
     shift
     if "$@"; then ok "$what"; else bad "not so: $what"; fi
 }
-# within <seconds> <command>...: try until it succeeds.
 have() {
     local tool
     for tool in "$@"; do
@@ -64,15 +58,17 @@ within() {
 # ours <command>...: run with a home of its own, so that nothing of whoever
 # runs this is read or written, and without a screen.
 ours() {
-    env -u DISPLAY -u WAYLAND_DISPLAY HOME="$work/home" XDG_DATA_HOME="$work/xdg-data" \
-        XDG_CONFIG_HOME="$work/xdg-config" TMPDIR="$work/tmp" "$@"
+    env -u DISPLAY -u WAYLAND_DISPLAY HOME="$work/home" \
+        XDG_DATA_HOME="$work/xdg-data" XDG_CONFIG_HOME="$work/xdg-config" \
+        XDG_CACHE_HOME="$work/xdg-cache" TMPDIR="$work/tmp" \
+        REUSE_CHECK_DELAY=0 "$@"
 }
 # The processes that run the program from the image, whichever way the
 # image was started.
-processes() { pgrep -f "^$work/tmp/[^ ]*/usr/bin/anything --data-dir $data" | tr '\n' ' '; }
+processes() { pgrep -f "^$work/tmp/[^ ]*/bin/anything --data-dir $data" | tr '\n' ' '; }
 stopped() { [ -z "$(processes)" ]; }
 finish() {
-    pkill -f "^$work/tmp/[^ ]*/usr/bin/anything " 2>/dev/null
+    pkill -f "^$work/tmp/[^ ]*/bin/anything " 2>/dev/null
     rm -rf "$work"
     echo
     if [ "$failures" -gt 0 ]; then
@@ -83,59 +79,92 @@ finish() {
     exit 0
 }
 
-mkdir -p "$work/home/Applications" "$work/home/bin" "$work/tmp" "$work/files"
+mkdir -p "$work/home/Applications" "$work/home/bin" "$work/tmp" "$work/files" "$work/fakebin"
 copy="$work/home/Applications/Anything.AppImage"
 cp "$image" "$copy"
 chmod 755 "$copy"
 ln -s "$copy" "$work/home/bin/anything-cli"
 echo "The walrus exhibition opens in March." > "$work/files/notes.txt"
 
+# A fake external `tesseract` on PATH so we can inspect the exact environment
+# and open file descriptors that external host programs receive when Anything
+# spawns them.
+cat > "$work/fakebin/tesseract" <<'EOF'
+#!/bin/sh
+if [ "$1" = "--version" ]; then
+    if [ -n "${ANYTHING_TEST_CHILD_ENV:-}" ]; then
+        env | sort > "$ANYTHING_TEST_CHILD_ENV"
+    fi
+    if [ -n "${ANYTHING_TEST_CHILD_FD:-}" ]; then
+        find /proc/self/fd -mindepth 1 -printf '%l\n' 2>/dev/null > "$ANYTHING_TEST_CHILD_FD" || true
+    fi
+    echo "tesseract 5.3.0"
+    exit 0
+fi
+if [ "$1" = "--list-langs" ]; then
+    echo "List of available languages:"
+    echo "eng"
+    exit 0
+fi
+exit 0
+EOF
+chmod 755 "$work/fakebin/tesseract"
+
+say "Image header and hybrid SquashFS/DwarFS layout"
+check "it begins with ELF and AppImage type 2 magic" bash -c '
+    hdr=$(od -An -tx1 -N11 "$1" | tr -d " \n")
+    [ "${hdr#7f454c46}" != "$hdr" ] && [ "${hdr%414902}" != "$hdr" ]
+' _ "$copy"
+offset=$(ours "$copy" --appimage-offset 2>/dev/null || true)
+check "it reports a numeric payload offset" test -n "$offset" -a "${offset##*[!0-9]*}" = "$offset"
+if [ -n "$offset" ] && [ "${offset##*[!0-9]*}" = "$offset" ]; then
+    check "a SquashFS metadata sidecar sits at --appimage-offset" bash -c '
+        magic=$(dd if="$1" bs=1 skip="$2" count=4 2>/dev/null)
+        [ "$magic" = "hsqs" ]
+    ' _ "$copy" "$offset"
+    check "the DwarFS payload follows at offset + 128 KiB" bash -c '
+        magic=$(dd if="$1" bs=1 skip="$(( $2 + 131072 ))" count=6 2>/dev/null)
+        [ "$magic" = "DWARFS" ]
+    ' _ "$copy" "$offset"
+fi
+
 say "What is in the image"
 (cd "$work" && ours "$copy" --appimage-extract > /dev/null 2>&1) || bad "the image could not be unpacked"
-inside="$work/squashfs-root"
-for file in AppRun usr/bin/anything usr/bin/anything-cli; do
+inside="$work/AppDir"
+check "AppDir exists and squashfs-root links to it" test -d "$inside" -a -L "$work/squashfs-root"
+for file in AppRun AppRun.sh bin/anything bin/anything-cli shared/bin/anything shared/bin/anything-cli; do
     check "$file is there, to be run" test -x "$inside/$file"
 done
-for file in anything.desktop anything.png usr/share/applications/anything.desktop \
-    usr/share/icons/hicolor/256x256/apps/anything.png usr/share/doc/anything/LICENSE; do
+for file in anything.desktop anything.png .DirIcon share/applications/anything.desktop \
+    share/icons/hicolor/256x256/apps/anything.png share/doc/anything/LICENSE; do
     check "$file is there" test -f "$inside/$file"
 done
-check "the icon for file managers is the icon" test "$(readlink "$inside/.DirIcon")" = anything.png
 check "the menu entry names the version" grep -qx "X-AppImage-Version=$version" "$inside/anything.desktop"
 if command -v desktop-file-validate > /dev/null; then
-    check "the menu entry is one" desktop-file-validate "$inside/anything.desktop"
+    check "the menu entry is valid" desktop-file-validate "$inside/anything.desktop"
 fi
-# What describes the application to the catalogues.
-metainfo="$inside/usr/share/metainfo/io.github.prash_p.anything.appdata.xml"
+metainfo="$inside/share/metainfo/io.github.prash_p.anything.appdata.xml"
 check "the description for catalogues is there" test -f "$metainfo"
 check "and names the version" grep -q "<release version=\"$version\" date=\"[0-9-]*\">" "$metainfo"
 if command -v appstreamcli > /dev/null; then
-    check "and is one" appstreamcli validate-tree --no-net "$inside"
+    check "and is valid AppStream metadata" appstreamcli validate --no-net "$metainfo"
 fi
+check "host /usr/share paths were not binary-patched into a /tmp symlink hook" \
+    test ! -e "$inside/bin/01-path-mapping-hardcoded.hook"
 
-say "The libraries that came along"
-libraries="$inside/usr/lib/anything"
-check "there is a list of them" test -f "$libraries/families"
-listed=$(sed 's/#.*//' "$libraries/families" 2> /dev/null | tr -s ' \t\n' '\n\n\n' | sed '/^$/d')
-check "which names the X11 half of the keyboard library last in its family" \
-    grep -q "libxkbcommon\.so\.0 libxkbcommon-x11\.so\.0\$" "$libraries/families"
-check "every library on the list is in the image, and no other" test \
-    "$(echo "$listed" | sort)" = "$(find "$inside" -name '*.so*' -printf '%P\n' | sed -n 's|^usr/lib/anything/||p' | sort)"
-check "none is a library that every desktop has, and that is tied to it" test -z \
-    "$(find "$inside" -name '*.so*' -printf '%f\n' | grep -E '^(libc|libm|libstdc\+\+|libgcc_s|libX11|libX11-xcb|libxcb|libGL|libEGL|libGLX|libwayland-client|libdrm|libfontconfig|libfreetype)\.so')"
-if command -v dpkg-query > /dev/null; then
-    check "their licences came along" test -n "$(ls "$inside/usr/share/doc/anything/licences" 2> /dev/null)"
-fi
-# The way the program loads them where the system has none: by their
-# files, in their order. Each has to find what it needs.
-if command -v python3 > /dev/null; then
-    check "they can be loaded, in the order of the list" python3 -I -c '
-import ctypes, sys
-for name in sys.argv[2:]:
-    ctypes.CDLL(sys.argv[1] + "/" + name, mode=ctypes.RTLD_GLOBAL)
-' "$libraries" $listed
-fi
-rm -rf "$inside"
+say "Bundled AnyLinux runtime and libraries"
+for pattern in 'libc.so.6' 'ld-linux-*.so.*' 'libxkbcommon.so.0' 'libxkbcommon-x11.so.0' \
+    'libwayland-client.so.0' 'libwayland-egl.so.1' 'libGL.so.1' 'libEGL.so.1' \
+    'libvulkan.so.1' 'libdbus-1.so.3' 'libfontconfig.so.1'; do
+    check "bundles $pattern" test -n "$(find "$inside/lib" -maxdepth 1 -name "$pattern" | head -n 1)"
+done
+for helper in anylinux.so cross-libc-dlopen.so gl-fwd.so egl-fwd.so gles-fwd.so; do
+    check "preloads $helper" test -f "$inside/lib/sharun-preload/$helper"
+done
+check "ships zero Mesa/LLVM GPU drivers (USE_HOST_DRIVERS=1)" test -z \
+    "$(find "$inside/lib" -name 'libLLVM*.so*' -o -name 'libgallium*.so*' -o -name '*_dri.so*' -o -name 'libvulkan_radeon*' -o -name 'libvulkan_intel*' -o -name 'libvulkan_lvp*')"
+check "bundled licences came along" test -n "$(ls "$inside/share/licenses" 2> /dev/null)"
+rm -rf "$inside" "$work/squashfs-root"
 
 # way <mounted|unpacked>: start the image that way and look.
 way() {
@@ -152,6 +181,11 @@ way() {
     check "the application" test "$(ours "$copy" --version)" = "anything $version"
     check "the command line tool, through a link by its name" \
         test "$(ours "$work/home/bin/anything-cli" --version)" = "anything-cli $version"
+    check "a positional query named 'anything-cli' still goes to anything, not anything-cli" \
+        bash -c '
+            err=$(ours_err=$("$1" --background anything-cli 2>&1); printf "%s" "$ours_err")
+            echo "$err" | grep -q "a search cannot be combined"
+        ' _ "$copy"
 
     say "$how: the command line tool indexes and finds"
     ours "$work/home/bin/anything-cli" --data-dir "$data" index "$work/files" \
@@ -160,7 +194,12 @@ way() {
         <<< "$(ours "$work/home/bin/anything-cli" --data-dir "$data" search walrus 2>&1)"
 
     say "$how: the application, started in the background"
-    (cd "$work" && ours "$copy" --data-dir "$data" --background --verbose \
+    local child_env="$out/$how-child.env"
+    local child_fd="$out/$how-child.fd"
+    rm -f "$child_env" "$child_fd"
+    (cd "$work" && ours env PATH="$work/fakebin:/usr/bin:/bin" \
+        ANYTHING_TEST_CHILD_ENV="$child_env" ANYTHING_TEST_CHILD_FD="$child_fd" \
+        "$copy" --data-dir "$data" --background --verbose \
         > "$out/$how-program.txt" 2>&1) &
     took_note() { grep -q "updates: installed as" "$out/$how-program.txt"; }
     if ! within 60 took_note; then
@@ -176,47 +215,47 @@ way() {
     program=$(processes | cut -d' ' -f1)
     check "it runs" test -n "$program"
 
-    # A document arrives: the program reads it in a process of its own,
-    # which stands for every program that it starts.
-    cp "$root/crates/anything-core/tests/fixtures/sample.docx" "$work/files/arrived-$how.docx"
-    local child="" n
-    for n in $(seq 400); do
-        child=$(pgrep -P "${program:-0}" | head -n 1)
-        [ -n "$child" ] && break
-        sleep 0.05
-    done
-    if [ -n "$child" ] && [ -r "/proc/$child/environ" ]; then
-        check "what it starts is not told about the image" test -z \
-            "$(tr '\0' '\n' < "/proc/$child/environ" | grep -E '^(APPIMAGE|APPDIR|ARGV0|OWD)=')"
-        check "nor given a hold on where the image is mounted" test -z \
-            "$(find "/proc/$child/fd" -lname "$work/tmp/*" 2> /dev/null)"
+    # Wait for OCR detection to invoke our fake external `tesseract`.
+    got_child() { [ -s "$child_env" ]; }
+    if within 20 got_child; then
+        check "external host programs do not see AppImage/sharun/bundled variables" test -z \
+            "$(grep -E '^(APPIMAGE|APPDIR|APPOFFSET|ARGV0|ARG0|OWD|SHARUN_DIR|SHARUN_BIN_NAME|URUNTIME|URUNTIME_DIR|CROSS_LIBC_DLOPEN_ROOT|GCONV_PATH|LD_PRELOAD)=' "$child_env")"
+        check "external host programs get the host XDG_CACHE_HOME back" \
+            grep -qx "XDG_CACHE_HOME=$work/xdg-cache" "$child_env"
+        check "external host programs do not get the AppDir in PATH" test -z \
+            "$(grep '^PATH=' "$child_env" | grep -F "$work/tmp")"
+        check "external host programs do not get the AppDir in XDG_DATA_DIRS" test -z \
+            "$(grep '^XDG_DATA_DIRS=' "$child_env" | grep -F "$work/tmp")"
+        check "external host programs hold no FDs into the AppDir" test -z \
+            "$(grep -F "$work/tmp/" "$child_fd" 2>/dev/null)"
     else
-        warn "$how: no process that the application started was seen"
+        bad "$how: external host child (fake tesseract) was never invoked"
     fi
+
+    # A document arrives: the program extracts it in its worker process.
+    cp "$root/crates/anything-core/tests/fixtures/sample.docx" "$work/files/arrived-$how.docx"
     found() { ours "$work/home/bin/anything-cli" --data-dir "$data" search "arrived-$how" 2>&1 | grep -q "arrived-$how.docx"; }
-    check "and the document is found" within 30 found
+    check "and an arriving document is extracted by the worker and found" within 30 found
 
     say "$how: a second start reaches the first, and stops it"
     check "asked to quit" ours "$copy" --data-dir "$data" --quit
     check "the application ends" within 30 stopped
     if [ "$how" = mounted ]; then
-        unmounted() { let_go && [ -z "$(find "$work/tmp" -maxdepth 1 -name '.mount_*')" ]; }
+        unmounted() {
+            ! grep -qF " $work/tmp/" /proc/mounts && \
+                [ -z "$(find "$work/tmp" -maxdepth 1 -type d -name '.mount_*')" ]
+        }
         check "and nothing stays mounted" within 20 unmounted
         unmounted || {
-            grep -F " $work/tmp/" /proc/mounts
+            grep -F " $work/tmp/" /proc/mounts || true
             ls -la "$work/tmp"
         } | sed 's/^/   /'
     fi
 }
 
-# Is this a computer on which an image can be mounted? One that cannot
-# says so instead of starting the program. Asked by starting it as anybody
-# would: an image that is told to mount itself and no more (--appimage-mount)
-# has to be stopped, and one that is stopped while it is mounted may leave
-# the mount behind.
-let_go() { ! grep -qF " $work/tmp/" /proc/mounts; }
+# Test mounted mode when FUSE or unshare mounting succeeds without extraction.
 unset APPIMAGE_EXTRACT_AND_RUN
-if [ "$(ours "$copy" --version 2> "$out/mount.txt")" = "anything $version" ]; then
+if [ "$(ours env URUNTIME_EXTRACT=0 "$copy" --version 2> "$out/mount.txt")" = "anything $version" ]; then
     way mounted
 else
     say "mounted: left out"
@@ -232,7 +271,8 @@ on_screen() {
     shift
     data="$work/data-$how"
     (cd "$work" && "$@" env -u WAYLAND_DISPLAY DISPLAY="$DISPLAY" HOME="$work/home" \
-        XDG_DATA_HOME="$work/xdg-data" XDG_CONFIG_HOME="$work/xdg-config" TMPDIR="$work/tmp" \
+        XDG_DATA_HOME="$work/xdg-data" XDG_CONFIG_HOME="$work/xdg-config" \
+        XDG_CACHE_HOME="$work/xdg-cache" TMPDIR="$work/tmp" REUSE_CHECK_DELAY=0 \
         LC_ALL=C LIBGL_ALWAYS_SOFTWARE=1 APPIMAGE_EXTRACT_AND_RUN=1 \
         "$copy" --data-dir "$data" --verbose > "$out/$how-program.txt" 2>&1) &
     window() { xdotool search --onlyvisible --name '^Anything' > /dev/null 2>&1; }
@@ -242,12 +282,11 @@ on_screen() {
         sed 's/^/   /' "$out/$how-program.txt"
         bad "no window came up"
     fi
-    grep "libxkbcommon-x11" "$out/$how-program.txt" | sed 's/^/   /'
     check "asked to quit" ours env APPIMAGE_EXTRACT_AND_RUN=1 "$copy" --data-dir "$data" --quit
     check "the application ends" within 30 stopped
 }
-# without_the_x11_half <command>...: run where the file of the library is
-# an empty one, as for a system that has none.
+# without_the_x11_half <command>...: run where the host's libxkbcommon-x11 is
+# an empty file, proving the bundled copy is used instead.
 without_the_x11_half() {
     if [ "$(id -u)" = 0 ]; then
         unshare -m sh -c 'mount --bind /dev/null "$0" && exec "$@"' "$system_half" "$@"
@@ -264,31 +303,43 @@ if have Xvfb xdotool; then
     Xvfb "$DISPLAY" -screen 0 1024x768x24 -nolisten tcp > /dev/null 2>&1 &
     screen=$!
     within 10 xdotool getdisplaygeometry > /dev/null 2>&1 || bad "Xvfb did not start"
-    # The file of the library that the system has, if it has one.
     system_half=$(ldconfig -p 2> /dev/null | sed -n 's|^[[:space:]]*libxkbcommon-x11\.so\.0 .*=> ||p' | head -n 1)
     [ -z "$system_half" ] || system_half=$(readlink -f "$system_half")
+    say "on a screen: on this system"
+    on_screen screen
     if [ -n "$system_half" ]; then
-        say "on a screen: with the keyboard library of the system"
-        on_screen screen
-        check "the library of the system was used" \
-            grep -q "libxkbcommon-x11.so.0: the one of the system" "$out/screen-program.txt"
-        say "on a screen: on a system without the X11 half of the keyboard library"
+        say "on a screen: with host libxkbcommon-x11 hidden"
         if without_the_x11_half true 2> /dev/null; then
             on_screen screen-without without_the_x11_half
         else
-            echo "   left out (it takes root, or sudo without a password, to be without it here)"
+            echo "   left out (it takes root, or sudo without a password, to hide the host library)"
         fi
-    else
-        say "on a screen: on a system without the X11 half of the keyboard library, as this one is"
-        on_screen screen-without
-    fi
-    if [ -f "$out/screen-without-program.txt" ]; then
-        check "the library that came along was used" grep -q \
-            "libxkbcommon-x11.so.0: the system has none; using the one that came along" \
-            "$out/screen-without-program.txt"
     fi
     kill "$screen" 2> /dev/null
 else
     echo "   left out"
 fi
+
+say "In an Alpine Linux (musl) container"
+if command -v docker > /dev/null 2>&1 && docker info > /dev/null 2>&1; then
+    check "runs CLI, indexing, and worker extraction on musl libc" \
+        docker run --rm \
+            -v "$copy:/app/Anything.AppImage:ro" \
+            -v "$root/crates/anything-core/tests/fixtures:/fixtures:ro" \
+            alpine:3.21 sh -ec '
+                export APPIMAGE_EXTRACT_AND_RUN=1 REUSE_CHECK_DELAY=0
+                test "$(/app/Anything.AppImage --version)" = "anything '"$version"'"
+                ln -s /app/Anything.AppImage /tmp/anything-cli
+                test "$(/tmp/anything-cli --version)" = "anything-cli '"$version"'"
+                mkdir -p /tmp/data /tmp/docs
+                echo "The walrus exhibition opens in March." > /tmp/docs/notes.txt
+                cp /fixtures/sample.docx /tmp/docs/sample.docx
+                /tmp/anything-cli --data-dir /tmp/data index /tmp/docs >/dev/null
+                /tmp/anything-cli --data-dir /tmp/data search walrus | grep -q "notes.txt"
+                /tmp/anything-cli --data-dir /tmp/data search sample | grep -q "sample.docx"
+            '
+else
+    echo "   left out (docker is not available here)"
+fi
+
 finish

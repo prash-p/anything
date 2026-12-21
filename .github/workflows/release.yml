@@ -92,18 +92,17 @@ jobs:
           test "$(./target/release/anything-cli --version)" = "anything-cli $VERSION"
       - name: Archive
         run: packaging/linux/package.sh dist
-      # One file that holds both programs and runs where it is put: made,
-      # and then started the way its user starts it.
+      # One file that holds both programs and runs anywhere on Linux: made
+      # inside the pinned Arch container, and then started the way its user
+      # starts it.
       - name: AppImage
         env:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           sudo apt-get update -q
-          # What makes the image and looks into it; the libraries that go
-          # into it; and a screen to show its window on.
+          # What looks into the image and a screen to show its window on.
           sudo apt-get install -y -q --no-install-recommends \
-            squashfs-tools desktop-file-utils appstream \
-            libxrender1 libxfixes3 libxcursor1 libxext6 libxi6 libxcb-xkb1 libxkbcommon0 libxkbcommon-x11-0 \
+            desktop-file-utils appstream \
             xvfb xdotool libgl1 libgl1-mesa-dri libglx-mesa0
           image=$(packaging/linux/appimage.sh dist)
           test "$image" = "dist/anything-$VERSION-x86_64.AppImage"

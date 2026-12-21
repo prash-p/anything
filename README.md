@@ -156,10 +156,16 @@ ln -s ~/Applications/anything-<version>-x86_64.AppImage ~/.local/bin/anything-cl
 anything-cli search walrus
 ```
 
-To start, an AppImage mounts what is in it, which takes FUSE (`fusermount`,
-in the package `fuse3` or `fuse`; desktop distributions have it). Where
-there is none — in a container, say — `APPIMAGE_EXTRACT_AND_RUN=1` in the
-environment has it unpack itself for each run instead.
+The AppImage is built as an
+[AnyLinux AppImage](https://github.com/pkgforge-dev/Anylinux-AppImages): it
+carries its own C library, dynamic linker, and windowing libraries, and uses
+`uruntime`, which mounts via FUSE where `fusermount` is available, falls back
+to user namespaces where it is not, and falls back to unpacking itself into
+`TMPDIR` otherwise (you can also force extraction with
+`APPIMAGE_EXTRACT_AND_RUN=1`). That lets it run on older distributions (such
+as Ubuntu 18.04), musl-based distributions (such as Alpine), and non-FHS
+systems (such as NixOS, directly without `appimage-run`). GPU drivers stay on
+the host and are bridged across libc boundaries via `cross-libc-dlopen`.
 
 Any distribution, installed by a script:
 
@@ -171,18 +177,16 @@ cd anything-<version>-linux-x86_64
 
 `./install.sh --uninstall` removes it again.
 
-However they arrive, the programs need nothing beyond the usual desktop
-libraries (X11 or Wayland, OpenGL or Vulkan), which are those of your
-system. Under X11 the window also asks for the X11 half of the keyboard
-library (`libxkbcommon-x11`), which a desktop can be without, and for the
-libraries for the pointer and for input devices. The `.deb` package
-recommends them; the AppImage has them in it, and uses its own only where
-the system has none. Where the keyboard library is missing all the same —
-after `install.sh`, or a build from source — Anything says so when it is
-started, and which package brings it (`libxkbcommon-x11-0` on Debian and
-Ubuntu, `libxkbcommon-x11` on Fedora and Arch). The programs are built on Ubuntu 22.04 and so run
-where the C library is that one's or newer (glibc 2.35, in distributions
-since 2022), and not where it is another, as on Alpine.
+The `.deb` package and `.tar.gz` archive are built on Ubuntu 22.04 and run
+where the C library is glibc 2.35 or newer (distributions since 2022). They
+rely on the system's desktop libraries (X11 or Wayland, OpenGL or Vulkan).
+Under X11 the window also asks for the X11 half of the keyboard library
+(`libxkbcommon-x11`), which a desktop can be without, and for the libraries
+for the pointer and for input devices. The `.deb` package recommends them;
+the AppImage bundles them. Where the keyboard library is missing — after
+`install.sh`, or a build from source — Anything says so when it is started,
+and which package brings it (`libxkbcommon-x11-0` on Debian and Ubuntu,
+`libxkbcommon-x11` on Fedora and Arch).
 
 ### macOS
 
@@ -1413,7 +1417,7 @@ the top of this page is made by what is in `scripts/demo`, which says how.
 # Linux archive, AppImage and Debian package
 cargo build --release -p anything -p anything-cli
 packaging/linux/package.sh
-packaging/linux/appimage.sh             # needs squashfs-tools and curl, and the libraries that go into it
+packaging/linux/appimage.sh             # needs Arch Linux, or docker/podman for the pinned Arch container
 cargo deb -p anything --no-build        # needs cargo-deb
 
 # Windows archive and installer (needs zip and NSIS; also works on Linux
