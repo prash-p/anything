@@ -268,6 +268,14 @@ jobs:
           cargo build --locked --config .github/cargo-ci.toml -p anything -p anything-cli
           image=$(ANYTHING_BIN_DIR=target/debug packaging/linux/appimage.sh "$RUNNER_TEMP/appimage")
           scripts/linux/appimage-test.sh "$image" "$RUNNER_TEMP/appimage/said"
+      # The portable AnyLinux AppImage, built inside the pinned Arch Linux
+      # container with debloated Mesa, and verified including in a driverless
+      # Alpine (musl) container.
+      - name: The AnyLinux AppImage for Linux
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          image=$(ANYTHING_BIN_DIR=target/debug packaging/linux/appimage-anylinux.sh "$RUNNER_TEMP/appimage-anylinux")
+          scripts/linux/appimage-anylinux-test.sh "$image" "$RUNNER_TEMP/appimage-anylinux/said"
       - name: Dragging files out of the window on Windows
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh

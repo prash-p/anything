@@ -109,6 +109,16 @@ jobs:
           test "$image" = "dist/anything-$VERSION-x86_64.AppImage"
           ls -l "$image"
           scripts/linux/appimage-test.sh "$image" "$RUNNER_TEMP/appimage"
+      # Portable AnyLinux AppImage with its own C library and minimal Mesa, for
+      # older glibc, musl, and minimal container systems.
+      - name: AnyLinux AppImage
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          image=$(packaging/linux/appimage-anylinux.sh dist)
+          test "$image" = "dist/anything-$VERSION-anylinux-x86_64.AppImage"
+          ls -l "$image"
+          scripts/linux/appimage-anylinux-test.sh "$image" "$RUNNER_TEMP/appimage-anylinux"
       - name: Debian package
         run: |
           cargo install cargo-deb --version 3.8.0 --locked

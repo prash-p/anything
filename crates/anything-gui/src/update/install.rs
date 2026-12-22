@@ -45,6 +45,9 @@ pub enum Installation {
     /// This AppImage on Linux, which can be replaced.
     #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
     AppImage(Image),
+    /// This AnyLinux AppImage on Linux, which can be replaced.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+    AnyLinuxAppImage(Image),
     /// Something this program does not replace by itself.
     Other,
 }
@@ -65,7 +68,11 @@ impl Installation {
         #[cfg(all(unix, not(target_os = "macos")))]
         if let Some(image) = crate::appimage::image() {
             return if image_can_be_replaced(&image.path) {
-                Installation::AppImage(image.clone())
+                if crate::appimage::is_anylinux() {
+                    Installation::AnyLinuxAppImage(image.clone())
+                } else {
+                    Installation::AppImage(image.clone())
+                }
             } else {
                 Installation::Other
             };
@@ -88,6 +95,7 @@ impl Installation {
             Installation::WindowsSetup => Some(Kind::Installer),
             Installation::LinuxPrefix(_) | Installation::MacBundle(_) => Some(Kind::Archive),
             Installation::AppImage(_) => Some(Kind::AppImage),
+            Installation::AnyLinuxAppImage(_) => Some(Kind::AnyLinuxAppImage),
             Installation::Other => None,
         }
     }
@@ -105,6 +113,7 @@ pub fn file_name(version: Version, kind: Kind) -> String {
         Kind::Installer => format!("anything-{version}-setup.exe"),
         Kind::Archive => format!("anything-{version}.tar.gz"),
         Kind::AppImage => format!("anything-{version}.AppImage"),
+        Kind::AnyLinuxAppImage => format!("anything-{version}-anylinux.AppImage"),
     }
 }
 
@@ -654,6 +663,10 @@ mod tests {
         assert_eq!(
             file_name(Version(1, 2, 3), Kind::AppImage),
             "anything-1.2.3.AppImage"
+        );
+        assert_eq!(
+            file_name(Version(1, 2, 3), Kind::AnyLinuxAppImage),
+            "anything-1.2.3-anylinux.AppImage"
         );
         // The names that the release gives its downloads.
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

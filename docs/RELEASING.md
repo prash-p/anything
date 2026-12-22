@@ -349,6 +349,31 @@ one:
    `packaging/linux/appimage.sh`, and rehearse a release without
    publishing.
 
+### The AnyLinux AppImage
+
+Alongside the traditional Type-2 AppImage, each release builds a portable
+[AnyLinux AppImage](https://github.com/pkgforge-dev/Anylinux-AppImages)
+(`anything-<version>-anylinux-x86_64.AppImage`) via
+`packaging/linux/appimage-anylinux.sh` and tests it with
+`scripts/linux/appimage-anylinux-test.sh`.
+
+- Packaging runs inside a digest-pinned Arch Linux container
+  (`ghcr.io/pkgforge-dev/archlinux@sha256:…`) via `docker` or `podman` so
+  staging under `/usr` and installing pkgforge's debloated LLVM-free Mesa
+  (`mesa-nano` + Vulkan drivers, including `softpipe` for driverless hosts)
+  is isolated and repeatable.
+- `quick-sharun.sh` and `get-debloated-pkgs.sh` are pinned to a specific
+  commit of `pkgforge-dev/Anylinux-AppImages` and verified by SHA-256.
+  `quick-sharun` bundles glibc, `ld-linux`, the windowing/keyboard/D-Bus/font
+  libraries, and minimal Mesa, wraps the binaries via `Anylinux-sharun`, and
+  packs a hybrid 128 KiB SquashFS metadata sidecar + DwarFS payload behind
+  `uruntime` (with no `UPINFO` embedded, so Anything's minisign updater
+  handles self-updates via the `"anylinux-appimage"` entry in `latest.json`).
+- To update the pinned Arch image or `Anylinux-AppImages` revision, update
+  `arch_image`, `anylinux_rev`, `quick_sharun_sha256`, and
+  `debloated_pkgs_sha256` in `packaging/linux/appimage-anylinux.sh`, and
+  rehearse a release without publishing.
+
 ### The catalogue of AppImages
 
 [appimage.github.io](https://appimage.github.io/) lists AppImages, and

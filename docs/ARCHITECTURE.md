@@ -1034,6 +1034,19 @@ none, `main` blocks on the queue.
   closed in its children, so that the programs it opens documents in are
   neither told that they are an AppImage nor keep the image mounted after
   Anything has ended.
+- **From an AnyLinux AppImage** (`packaging/linux/appimage-anylinux.sh`).
+  Each release also ships a portable
+  [AnyLinux AppImage](https://github.com/pkgforge-dev/Anylinux-AppImages)
+  (`anything-<version>-anylinux-x86_64.AppImage`) built with `quick-sharun`,
+  `Anylinux-sharun`, `uruntime`, and pkgforge's minimal LLVM-free Mesa
+  drivers (`mesa-nano` + Vulkan). When `SHARUN_DIR` matches `APPDIR`,
+  `appimage.rs` records the copy as an AnyLinux AppImage (so the updater
+  fetches `"anylinux-appimage"` from `latest.json`), keeps the runtime and
+  `HOST_*`/`REAL_*` variables intact for `anylinux.so`'s automatic child
+  environment cleaning, and still marks inherited file descriptors
+  close-on-exec. A small hook (`99-anything-dispatch.hook`) preserves
+  positional search queries such as `anything anything-cli` without editing
+  `AppRun.sh`.
 
 ### New versions (`update/`)
 

@@ -161,6 +161,15 @@ in the package `fuse3` or `fuse`; desktop distributions have it). Where
 there is none — in a container, say — `APPIMAGE_EXTRACT_AND_RUN=1` in the
 environment has it unpack itself for each run instead.
 
+For distributions with an older C library (older than glibc 2.35), musl
+distributions such as Alpine, or minimal environments without FUSE or host
+graphics drivers, each release also includes a portable
+[AnyLinux AppImage](https://github.com/pkgforge-dev/Anylinux-AppImages)
+(`anything-<version>-anylinux-x86_64.AppImage`). It works the same way
+(including `anything-cli` symlink dispatch and self-updates), bundles its own
+C library and minimal Mesa drivers, and falls back from FUSE to extraction
+automatically.
+
 Any distribution, installed by a script:
 
 ```sh
@@ -1410,10 +1419,11 @@ the top of this page is made by what is in `scripts/demo`, which says how.
 ### Building the downloads
 
 ```sh
-# Linux archive, AppImage and Debian package
+# Linux archive, AppImages and Debian package
 cargo build --release -p anything -p anything-cli
 packaging/linux/package.sh
 packaging/linux/appimage.sh             # needs squashfs-tools and curl, and the libraries that go into it
+packaging/linux/appimage-anylinux.sh    # needs docker or podman (runs inside the pinned Arch container)
 cargo deb -p anything --no-build        # needs cargo-deb
 
 # Windows archive and installer (needs zip and NSIS; also works on Linux
@@ -1435,9 +1445,10 @@ each takes.
 
 Every push to `main` that changes code runs the tests on all three systems;
 on the Macs the application is also put together, opened, and looked at
-(`scripts/mac/window-test.sh`), and on Linux the AppImage is put together
-and started, also the way a system without the libraries in it would
-start it (`scripts/linux/appimage-test.sh`).
+(`scripts/mac/window-test.sh`), and on Linux both AppImages are put together
+and started, also the way a system without the libraries in them would
+start them (`scripts/linux/appimage-test.sh` and
+`scripts/linux/appimage-anylinux-test.sh`).
 
 ## Licence
 

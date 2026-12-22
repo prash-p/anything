@@ -99,24 +99,62 @@ fn system_ui_font_candidates() -> Vec<std::path::PathBuf> {
         list.push("/System/Library/Fonts/SFNS.ttf".into());
         list.push("/System/Library/Fonts/Helvetica.ttc".into());
     } else {
-        for path in [
-            "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
-            "/usr/share/fonts/inter/Inter-Regular.ttf",
-            "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
-            "/usr/share/fonts/ubuntu/Ubuntu-R.ttf",
-            "/usr/share/fonts/truetype/open-sans/OpenSans-Regular.ttf",
-            "/usr/share/fonts/open-sans/OpenSans-Regular.ttf",
-            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
-        ] {
-            list.push(path.into());
+        list.extend(unix_ui_font_candidates(
+            std::env::var_os("XDG_DATA_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+            std::env::var_os("XDG_DATA_DIRS").as_deref(),
+        ));
+    }
+    list
+}
+
+/// Candidate Linux/Unix UI font files resolved through `XDG_DATA_HOME` and
+/// `XDG_DATA_DIRS` (defaulting to `/usr/local/share` and `/usr/share` per the
+/// XDG Base Directory specification) rather than hardcoded `/usr/share/fonts`
+/// paths.
+fn unix_ui_font_candidates(
+    xdg_data_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    xdg_data_dirs: Option<&std::ffi::OsStr>,
+) -> Vec<std::path::PathBuf> {
+    let mut bases: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(dir) = xdg_data_home.filter(|d| !d.is_empty()) {
+        bases.push(std::path::PathBuf::from(dir));
+    } else if let Some(home) = home.filter(|h| !h.is_empty()) {
+        bases.push(std::path::Path::new(home).join(".local").join("share"));
+    }
+    let dirs = xdg_data_dirs.filter(|d| !d.is_empty());
+    match dirs {
+        Some(dirs) => {
+            bases.extend(std::env::split_paths(dirs).filter(|p| !p.as_os_str().is_empty()))
+        }
+        None => bases.extend([
+            std::path::PathBuf::from("/usr/local/share"),
+            std::path::PathBuf::from("/usr/share"),
+        ]),
+    }
+
+    let relative = [
+        "truetype/inter/Inter-Regular.ttf",
+        "inter/Inter-Regular.ttf",
+        "opentype/inter/Inter-Regular.otf",
+        "truetype/noto/NotoSans-Regular.ttf",
+        "noto/NotoSans-Regular.ttf",
+        "google-noto/NotoSans-Regular.ttf",
+        "truetype/ubuntu/Ubuntu-R.ttf",
+        "ubuntu/Ubuntu-R.ttf",
+        "truetype/open-sans/OpenSans-Regular.ttf",
+        "open-sans/OpenSans-Regular.ttf",
+        "truetype/liberation2/LiberationSans-Regular.ttf",
+        "truetype/liberation/LiberationSans-Regular.ttf",
+        "liberation-sans/LiberationSans-Regular.ttf",
+        "liberation/LiberationSans-Regular.ttf",
+        "TTF/LiberationSans-Regular.ttf",
+    ];
+    let mut list = Vec::with_capacity(bases.len() * relative.len());
+    for rel in relative {
+        for base in &bases {
+            list.push(base.join("fonts").join(rel));
         }
     }
     list
@@ -210,4 +248,47 @@ pub fn install(ctx: &egui::Context) {
         visuals.hyperlink_color = Color32::from_rgb(96, 165, 250);
         visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(215);
     });
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn unix_ui_fonts_follow_xdg_data_dirs_and_default_to_standard_paths() {
+        let default_paths = unix_ui_font_candidates(None, Some(OsStr::new("/home/me")), None);
+        assert_eq!(
+            default_paths[0],
+            std::path::PathBuf::from(
+                "/home/me/.local/share/fonts/truetype/inter/Inter-Regular.ttf"
+            )
+        );
+        assert_eq!(
+            default_paths[1],
+            std::path::PathBuf::from("/usr/local/share/fonts/truetype/inter/Inter-Regular.ttf")
+        );
+        assert_eq!(
+            default_paths[2],
+            std::path::PathBuf::from("/usr/share/fonts/truetype/inter/Inter-Regular.ttf")
+        );
+
+        let custom = unix_ui_font_candidates(
+            Some(OsStr::new("/custom/data")),
+            Some(OsStr::new("/home/me")),
+            Some(OsStr::new("/nix/share:/opt/share")),
+        );
+        assert_eq!(
+            custom[0],
+            std::path::PathBuf::from("/custom/data/fonts/truetype/inter/Inter-Regular.ttf")
+        );
+        assert_eq!(
+            custom[1],
+            std::path::PathBuf::from("/nix/share/fonts/truetype/inter/Inter-Regular.ttf")
+        );
+        assert_eq!(
+            custom[2],
+            std::path::PathBuf::from("/opt/share/fonts/truetype/inter/Inter-Regular.ttf")
+        );
+    }
 }

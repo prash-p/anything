@@ -83,6 +83,8 @@ pub enum Kind {
     Archive,
     /// The AppImage for Linux.
     AppImage,
+    /// The AnyLinux AppImage for Linux (bundled C library and graphics stack).
+    AnyLinuxAppImage,
 }
 
 impl Kind {
@@ -91,6 +93,7 @@ impl Kind {
             "installer" => Some(Kind::Installer),
             "archive" => Some(Kind::Archive),
             "appimage" => Some(Kind::AppImage),
+            "anylinux-appimage" => Some(Kind::AnyLinuxAppImage),
             _ => None,
         }
     }
@@ -338,6 +341,11 @@ pub mod testing {
                     "url": format!("{base}/anything-{version}.AppImage"),
                     "size": archive.len(), "sha256": sha256_hex(archive),
                 },
+                {
+                    "platform": "linux-x86_64", "kind": "anylinux-appimage",
+                    "url": format!("{base}/anything-{version}-anylinux.AppImage"),
+                    "size": archive.len(), "sha256": sha256_hex(archive),
+                },
                 // One download for both kinds of Mac.
                 {
                     "platform": "macos-aarch64", "kind": "archive",
@@ -540,6 +548,10 @@ mod tests {
         assert_eq!(
             url(Kind::AppImage),
             Some("https://example.org/d/anything-0.3.0.AppImage")
+        );
+        assert_eq!(
+            url(Kind::AnyLinuxAppImage),
+            Some("https://example.org/d/anything-0.3.0-anylinux.AppImage")
         );
         assert_eq!(url(Kind::Installer), None);
         assert!(release
