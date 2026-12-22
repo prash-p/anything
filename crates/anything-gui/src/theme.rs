@@ -250,7 +250,7 @@ pub fn install(ctx: &egui::Context) {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::ffi::OsStr;
