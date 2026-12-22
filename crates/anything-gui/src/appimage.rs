@@ -43,17 +43,12 @@ pub struct Image {
 pub const UNPACK: &str = "APPIMAGE_EXTRACT_AND_RUN";
 
 /// What the runtime puts into the environment of the program for it.
-const FROM_THE_RUNTIME: [&str; 7] = [
-    "APPIMAGE",
-    "APPOFFSET",
-    "ARGV0",
-    "ARG0",
-    "OWD",
-    "URUNTIME",
-    "URUNTIME_DIR",
-];
+const FROM_THE_RUNTIME: [&str; 4] = ["APPIMAGE", "APPDIR", "ARGV0", "OWD"];
 
 static IMAGE: OnceLock<Option<Image>> = OnceLock::new();
+
+/// Whether the image is an AnyLinux AppImage (`Anylinux-sharun`).
+static ANYLINUX: OnceLock<bool> = OnceLock::new();
 
 /// The folder that the contents of the image are in, if this program runs
 /// from one.
@@ -74,28 +69,25 @@ pub fn take_note() {
         let folder = std::env::current_exe()
             .ok()
             .and_then(|exe| folder_of(std::env::var_os("APPDIR"), &exe));
-        let image = folder
-            .as_deref()
-            .and_then(|folder| image_in(std::env::var_os("APPIMAGE"), folder));
         let under_sharun = folder
             .as_deref()
             .is_some_and(|folder| is_sharun_folder(std::env::var_os("SHARUN_DIR"), folder));
+        let image = folder
+            .as_deref()
+            .and_then(|folder| image_in(std::env::var_os("APPIMAGE"), folder));
         (folder, image, under_sharun)
     } else {
         (None, None, false)
     };
     if folder.is_some() {
-        for name in FROM_THE_RUNTIME {
-            std::env::remove_var(name);
-        }
-        // Under Anylinux-sharun, the preloaded `anylinux.so` checks
-        // `getenv("APPDIR")` in this process to tell external host binaries
-        // apart from internal AppImage binaries and strip bundled library/data
-        // paths from their environment. Removing `APPDIR` here would disable
-        // that cleanup for third-party spawns such as `open::that_detached`.
-        // Direct external `Command`s clean their child envp via [`clean_child`].
+        // Under Anylinux-sharun, `anylinux.so` relies on `APPDIR` and the
+        // `HOST_*`/`REAL_*` variables remaining in this process to clean
+        // external child processes and preserve portable-home paths, so only
+        // strip the Type-2 runtime variables when not running under sharun.
         if !under_sharun {
-            std::env::remove_var("APPDIR");
+            for name in FROM_THE_RUNTIME {
+                std::env::remove_var(name);
+            }
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         for file in handed_down() {
@@ -104,17 +96,7 @@ pub fn take_note() {
     }
     let _ = FOLDER.set(folder);
     let _ = IMAGE.set(image);
-}
-
-/// Remove AppImage and sharun wrapper variables from an external host command's
-/// child environment without disturbing this process's own `APPDIR`.
-pub fn clean_child(command: &mut std::process::Command) {
-    #[cfg(all(unix, not(target_os = "macos")))]
-    if FOLDER.get().is_some_and(Option::is_some) {
-        anything_core::config::clean_appimage_child(command);
-    }
-    #[cfg(not(all(unix, not(target_os = "macos"))))]
-    let _ = command;
+    let _ = ANYLINUX.set(under_sharun);
 }
 
 /// Does `sharun_dir` point to the same AppDir as `folder`?
@@ -125,6 +107,12 @@ fn is_sharun_folder(sharun_dir: Option<OsString>, folder: &Path) -> bool {
     Path::new(&sharun_dir)
         .canonicalize()
         .is_ok_and(|path| path == folder)
+}
+
+/// Whether this program runs from an AnyLinux AppImage (`Anylinux-sharun`).
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+pub fn is_anylinux() -> bool {
+    ANYLINUX.get().copied().unwrap_or(false)
 }
 
 /// Load the libraries that came along in the image where the system has
@@ -348,7 +336,7 @@ mod tests {
             image_of(text(&image), text(&mounted), &exe),
             Some(Image {
                 path: image.clone(),
-                unpacked: false
+                unpacked: false,
             })
         );
         // Without the runtime having said anything.
@@ -388,9 +376,27 @@ mod tests {
             image_of(text(&image), text(&folder), &exe),
             Some(Image {
                 path: image,
-                unpacked: true
+                unpacked: true,
             })
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sharun_folder_matches_appdir_even_through_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let real = real.canonicalize().unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+
+        assert!(is_sharun_folder(text(&real), &real));
+        assert!(is_sharun_folder(text(&link), &real));
+        assert!(!is_sharun_folder(text(&other), &real));
+        assert!(!is_sharun_folder(None, &real));
     }
 
     #[test]
@@ -538,23 +544,5 @@ mod tests {
             Some(image),
             "the image is found"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn sharun_folder_matches_appdir_even_through_a_link() {
-        let tmp = tempfile::tempdir().unwrap();
-        let real = tmp.path().join("real");
-        std::fs::create_dir(&real).unwrap();
-        let real = real.canonicalize().unwrap();
-        let link = tmp.path().join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let other = tmp.path().join("other");
-        std::fs::create_dir(&other).unwrap();
-
-        assert!(is_sharun_folder(text(&real), &real));
-        assert!(is_sharun_folder(text(&link), &real));
-        assert!(!is_sharun_folder(text(&other), &real));
-        assert!(!is_sharun_folder(None, &real));
     }
 }

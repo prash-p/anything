@@ -45,6 +45,9 @@ pub enum Installation {
     /// This AppImage on Linux, which can be replaced.
     #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
     AppImage(Image),
+    /// This AnyLinux AppImage on Linux, which can be replaced.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+    AnyLinuxAppImage(Image),
     /// Something this program does not replace by itself.
     Other,
 }
@@ -65,7 +68,11 @@ impl Installation {
         #[cfg(all(unix, not(target_os = "macos")))]
         if let Some(image) = crate::appimage::image() {
             return if image_can_be_replaced(&image.path) {
-                Installation::AppImage(image.clone())
+                if crate::appimage::is_anylinux() {
+                    Installation::AnyLinuxAppImage(image.clone())
+                } else {
+                    Installation::AppImage(image.clone())
+                }
             } else {
                 Installation::Other
             };
@@ -88,6 +95,7 @@ impl Installation {
             Installation::WindowsSetup => Some(Kind::Installer),
             Installation::LinuxPrefix(_) | Installation::MacBundle(_) => Some(Kind::Archive),
             Installation::AppImage(_) => Some(Kind::AppImage),
+            Installation::AnyLinuxAppImage(_) => Some(Kind::AnyLinuxAppImage),
             Installation::Other => None,
         }
     }
@@ -105,6 +113,7 @@ pub fn file_name(version: Version, kind: Kind) -> String {
         Kind::Installer => format!("anything-{version}-setup.exe"),
         Kind::Archive => format!("anything-{version}.tar.gz"),
         Kind::AppImage => format!("anything-{version}.AppImage"),
+        Kind::AnyLinuxAppImage => format!("anything-{version}-anylinux.AppImage"),
     }
 }
 
@@ -284,16 +293,13 @@ pub fn unpack(archive: &Path, into: &Path) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(into);
     std::fs::create_dir_all(into)
         .map_err(|e| format!("{} could not be made ({e})", into.display()))?;
-    let mut command = Command::new("tar");
-    command
+    let output = Command::new("tar")
         .arg("-xzf")
         .arg(archive)
         .arg("-C")
         .arg(into)
         .args(["--strip-components=1", "--no-same-owner"])
-        .stdin(Stdio::null());
-    crate::appimage::clean_child(&mut command);
-    let output = command
+        .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("tar could not be run ({e})"))?;
     if !output.status.success() {
@@ -415,13 +421,10 @@ fn says_version(
     version: Version,
     environment: &[(&str, &str)],
 ) -> Result<(), String> {
-    let mut command = Command::new(program);
-    command
+    let output = Command::new(program)
         .arg("--version")
         .envs(environment.iter().copied())
-        .stdin(Stdio::null());
-    crate::appimage::clean_child(&mut command);
-    let output = command
+        .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("the new version does not start ({e})"))?;
     let said = String::from_utf8_lossy(&output.stdout);
@@ -616,7 +619,6 @@ fn run_script(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    crate::appimage::clean_child(&mut command);
     // A session of its own: the script must outlive this program, also
     // when the terminal that started this program closes.
     // SAFETY: setsid is safe to call between fork and exec.
@@ -661,6 +663,10 @@ mod tests {
         assert_eq!(
             file_name(Version(1, 2, 3), Kind::AppImage),
             "anything-1.2.3.AppImage"
+        );
+        assert_eq!(
+            file_name(Version(1, 2, 3), Kind::AnyLinuxAppImage),
+            "anything-1.2.3-anylinux.AppImage"
         );
         // The names that the release gives its downloads.
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

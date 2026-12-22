@@ -1004,32 +1004,49 @@ none, `main` blocks on the queue.
   a place of its own choosing, as it does with an application opened
   straight from the downloads folder, is not registered: the path would
   not exist the next day.)
-- **From an AppImage** (`appimage.rs`, `config::clean_appimage_child`).
-  The AppImage for Linux (`packaging/linux/appimage.sh`) is an AnyLinux
-  AppImage: `uruntime` in front of a 128 KiB SquashFS metadata sidecar and a
-  DwarFS payload, built inside a pinned Arch Linux container with
-  `quick-sharun`. `Anylinux-sharun` bundles glibc, the dynamic linker, and
-  the X11, Wayland, keyboard, D-Bus, fontconfig, and glvnd/Vulkan dispatcher
-  libraries that Anything `dlopen`s, launching `anything` and `anything-cli`
-  through `userland_execve` from hardlinks in `bin/` so `/proc/self/exe`
-  stays inside `$APPDIR/bin` without setting `LD_LIBRARY_PATH` (and the
-  extraction worker re-executes cleanly through the same hardlink).
-  `USE_HOST_DRIVERS=1` (`cross-libc-dlopen`) leaves GPU drivers on the host
-  and bridges them across glibc/musl boundaries. `AppRun.sh` dispatches
-  `anything-cli` when started via a symlink of that name, while keeping
-  positional arguments as queries for `anything`. The runtime tells the
-  program where the image is (`APPIMAGE`) and where its contents are
-  (`APPDIR`); the program believes that only when it finds itself under that
-  folder, so the image is what starts at login and what a new version
-  replaces. Having read them, `take_note` removes `APPIMAGE`, `APPOFFSET`,
-  `ARGV0`, `ARG0`, `OWD`, and `URUNTIME*` from its environment and marks
-  inherited file descriptors `FD_CLOEXEC`. Under `sharun` (`SHARUN_DIR`
-  matching `APPDIR`), `APPDIR` is kept in this process's own environment so
-  `anylinux.so` continues cleaning third-party spawns such as `xdg-open`,
-  while direct external commands (`tesseract`, `dbus-send`, terminals,
-  viewers, the detached updater shell) call `clean_appimage_child` to strip
-  wrapper and bundled library variables and restore host `PATH`,
-  `XDG_CACHE_HOME`, and `XDG_DATA_DIRS`.
+- **From an AppImage** (`appimage.rs`). The AppImage for Linux
+  (`packaging/linux/appimage.sh`) is the runtime of the AppImage project
+  with a SquashFS image behind it, which holds the two programs, the menu
+  entry, the icons and an `AppRun` that starts the window — or the command
+  line tool, when the image was started under the name `anything-cli`.
+  What the programs are linked with is the system's, and so is what a
+  window is made of. The window toolkit, though, loads a handful of
+  libraries by name when it starts under X11, and one of them — the X11
+  half of the keyboard library, `libxkbcommon-x11` — is on no system whose
+  desktop has no use for it; without it the program ended before it had a
+  window. The image carries these libraries in `usr/lib/anything`, with a
+  list (`families`) that says which belong together and in which order
+  they are loaded. Before the window is made the program asks the system
+  for each family's library, as the toolkit would, and where the system
+  has none it loads the family from the image by the paths of its files:
+  a library that is loaded is the one that anybody asking for its name
+  gets. So the libraries of the system are used wherever there are any,
+  the two halves of the keyboard library are always of one build, and no
+  search path goes into the environment, where the programs that Anything
+  starts would inherit it. The runtime
+  mounts the image on a temporary folder and tells the program in its
+  environment where the image is (`APPIMAGE`) and where it is mounted
+  (`APPDIR`). The program believes that only when it finds itself under
+  that folder, since any program started from an AppImage inherits the
+  same words; then the image is what starts at login and what a new
+  version replaces. Having read them, it takes the runtime's variables out
+  of its environment and marks the files that the runtime left open to be
+  closed in its children, so that the programs it opens documents in are
+  neither told that they are an AppImage nor keep the image mounted after
+  Anything has ended.
+- **From an AnyLinux AppImage** (`packaging/linux/appimage-anylinux.sh`).
+  Each release also ships a portable
+  [AnyLinux AppImage](https://github.com/pkgforge-dev/Anylinux-AppImages)
+  (`anything-<version>-anylinux-x86_64.AppImage`) built with `quick-sharun`,
+  `Anylinux-sharun`, `uruntime`, and pkgforge's minimal LLVM-free Mesa
+  drivers (`mesa-nano` + Vulkan). When `SHARUN_DIR` matches `APPDIR`,
+  `appimage.rs` records the copy as an AnyLinux AppImage (so the updater
+  fetches `"anylinux-appimage"` from `latest.json`), keeps the runtime and
+  `HOST_*`/`REAL_*` variables intact for `anylinux.so`'s automatic child
+  environment cleaning, and still marks inherited file descriptors
+  close-on-exec. A small hook (`99-anything-dispatch.hook`) preserves
+  positional search queries such as `anything anything-cli` without editing
+  `AppRun.sh`.
 
 ### New versions (`update/`)
 
@@ -1186,22 +1203,22 @@ takes notes.
   a Mac `scripts/mac/window-test.sh` has done so all along.
 
 - The AppImage is tested by starting it: `scripts/linux/appimage-test.sh`
-  takes one as `packaging/linux/appimage.sh` writes it, checks the ELF
-  `AI\x02` header and hybrid SquashFS metadata sidecar + DwarFS payload
-  layout, inspects the extracted `AppDir` (bundled runtime, preload helpers,
-  zero Mesa/LLVM drivers, desktop entry, AppStream metadata, licences), and
-  starts it both ways that `uruntime` starts an AppImage — mounted (via FUSE
-  or user namespaces) and unpacking itself — as the command line tool
+  takes one as `packaging/linux/appimage.sh` writes it, looks at what is
+  in it, and starts it both ways that an AppImage starts — mounted, where
+  the computer has FUSE, and unpacking itself — as the command line tool
   through a link by its name, and as the application in the background,
-  which has to take itself for that image, keep wrapper and bundled library
-  variables and mount FDs out of external host processes (checked through a
-  stub `tesseract`), extract documents in its worker, and leave nothing
-  mounted when a second start tells it to quit. Then it starts the image on
-  a screen of its own (Xvfb) and waits for the window (both as the computer
-  is and with host `libxkbcommon-x11` hidden), and runs CLI indexing and
-  worker extraction inside an Alpine Linux (musl) container when Docker is
-  available. CI runs it on an image of the debug build, and the release
-  workflow on the image it is about to publish.
+  which has to take itself for that image, keep the image and its mount
+  from the processes it starts, and leave nothing mounted when a second
+  start tells it to quit. Then it starts the image on a screen of its own
+  (Xvfb) and waits for the window: once as the computer is, and once with
+  an empty file in the place of the system's `libxkbcommon-x11`, in a
+  mount namespace of its own, which is how a system without that library
+  looks to the program; the log has to say that the library of the image
+  was used. It also checks the list of libraries against what is in the
+  image, loads them in the order of the list, and has `appstreamcli`
+  validate the description for software catalogues. CI runs it on an
+  image of the debug build, and the release workflow on the image it is
+  about to publish.
 
 - On a Mac nothing is tried by hand: nobody who works on Anything has one.
   The whole suite runs in CI on both kinds of Mac (Apple's processors and

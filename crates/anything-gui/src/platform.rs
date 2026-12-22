@@ -174,8 +174,7 @@ fn reveal_existing(path: &str) -> Result<(), String> {
     // The freedesktop file manager interface selects the file in Nautilus,
     // Dolphin, Nemo, Thunar, … Fall back to opening the folder.
     let uri = file_uri(path);
-    let mut command = Command::new("dbus-send");
-    command
+    let shown = Command::new("dbus-send")
         .args([
             "--session",
             "--print-reply",
@@ -189,9 +188,9 @@ fn reveal_existing(path: &str) -> Result<(), String> {
         .arg("string:")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    crate::appimage::clean_child(&mut command);
-    let shown = command.status().is_ok_and(|status| status.success());
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
     if shown {
         return Ok(());
     }
@@ -352,14 +351,13 @@ fn start_first(commands: &[Vec<String>], folder: &Path) -> bool {
         let Some((program, arguments)) = command.split_first() else {
             continue;
         };
-        let mut cmd = Command::new(program);
-        cmd.args(arguments)
+        let started = Command::new(program)
+            .args(arguments)
             .current_dir(folder)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        crate::appimage::clean_child(&mut cmd);
-        let started = cmd.spawn();
+            .stderr(Stdio::null())
+            .spawn();
         let Ok(mut child) = started else {
             continue;
         };

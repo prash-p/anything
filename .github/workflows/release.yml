@@ -92,22 +92,33 @@ jobs:
           test "$(./target/release/anything-cli --version)" = "anything-cli $VERSION"
       - name: Archive
         run: packaging/linux/package.sh dist
-      # One file that holds both programs and runs anywhere on Linux: made
-      # inside the pinned Arch container, and then started the way its user
-      # starts it.
+      # One file that holds both programs and runs where it is put: made,
+      # and then started the way its user starts it.
       - name: AppImage
         env:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           sudo apt-get update -q
-          # What looks into the image and a screen to show its window on.
+          # What makes the image and looks into it; the libraries that go
+          # into it; and a screen to show its window on.
           sudo apt-get install -y -q --no-install-recommends \
-            desktop-file-utils appstream \
+            squashfs-tools desktop-file-utils appstream \
+            libxrender1 libxfixes3 libxcursor1 libxext6 libxi6 libxcb-xkb1 libxkbcommon0 libxkbcommon-x11-0 \
             xvfb xdotool libgl1 libgl1-mesa-dri libglx-mesa0
           image=$(packaging/linux/appimage.sh dist)
           test "$image" = "dist/anything-$VERSION-x86_64.AppImage"
           ls -l "$image"
           scripts/linux/appimage-test.sh "$image" "$RUNNER_TEMP/appimage"
+      # Portable AnyLinux AppImage with its own C library and minimal Mesa, for
+      # older glibc, musl, and minimal container systems.
+      - name: AnyLinux AppImage
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          image=$(packaging/linux/appimage-anylinux.sh dist)
+          test "$image" = "dist/anything-$VERSION-anylinux-x86_64.AppImage"
+          ls -l "$image"
+          scripts/linux/appimage-anylinux-test.sh "$image" "$RUNNER_TEMP/appimage-anylinux"
       - name: Debian package
         run: |
           cargo install cargo-deb --version 3.8.0 --locked

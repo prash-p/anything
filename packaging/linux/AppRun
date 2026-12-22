@@ -1,0 +1,17 @@
+#!/bin/sh
+# What an AppImage of Anything runs when it is started: the desktop
+# application, or the command line tool when the image was started under the
+# name anything-cli, as through a link to it:
+#
+#   ln -s /path/to/anything-<version>-x86_64.AppImage ~/.local/bin/anything-cli
+#
+# The runtime of the AppImage says in ARGV0 under which name it was started.
+#
+# Nothing is said here about the libraries in usr/lib/anything: the program
+# loads them itself, and only where the system has none. A path to them in
+# the environment would go on to every program that Anything starts.
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+case "${ARGV0:-}" in
+    anything-cli | */anything-cli) exec "$here/usr/bin/anything-cli" "$@" ;;
+esac
+exec "$here/usr/bin/anything" "$@"

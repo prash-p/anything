@@ -253,19 +253,29 @@ jobs:
             sway grim jq wtype wl-clipboard
           cargo build --locked --config .github/cargo-ci.toml -p anything -p anything-cli
           scripts/linux/window-test.sh target/debug "$RUNNER_TEMP/drag/window"
-      # The AnyLinux AppImage for Linux, put together inside the pinned Arch
-      # container as a release puts it together, and started the way its user
-      # starts it: mounted and unpacking itself, as the application and as the
-      # command line tool, on a screen, and inside an Alpine (musl) container.
+      # The AppImage for Linux, put together as a release puts it together
+      # and started the way its user starts it: mounted and unpacking
+      # itself, as the application and as the command line tool, and on a
+      # screen, also as on a system that is without the libraries that the
+      # image brings.
       - name: The AppImage for Linux
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           sudo apt-get install -y -q --no-install-recommends \
-            fuse3 desktop-file-utils appstream \
+            squashfs-tools fuse3 desktop-file-utils appstream \
+            libxrender1 libxfixes3 libxcursor1 libxext6 libxi6 libxcb-xkb1 libxkbcommon0 libxkbcommon-x11-0 \
             xvfb xdotool libgl1 libgl1-mesa-dri libglx-mesa0
           cargo build --locked --config .github/cargo-ci.toml -p anything -p anything-cli
           image=$(ANYTHING_BIN_DIR=target/debug packaging/linux/appimage.sh "$RUNNER_TEMP/appimage")
           scripts/linux/appimage-test.sh "$image" "$RUNNER_TEMP/appimage/said"
+      # The portable AnyLinux AppImage, built inside the pinned Arch Linux
+      # container with debloated Mesa, and verified including in a driverless
+      # Alpine (musl) container.
+      - name: The AnyLinux AppImage for Linux
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          image=$(ANYTHING_BIN_DIR=target/debug packaging/linux/appimage-anylinux.sh "$RUNNER_TEMP/appimage-anylinux")
+          scripts/linux/appimage-anylinux-test.sh "$image" "$RUNNER_TEMP/appimage-anylinux/said"
       - name: Dragging files out of the window on Windows
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh

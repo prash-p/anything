@@ -867,13 +867,12 @@ pub(crate) mod linux {
 
     /// The desktop entry of the program that opens PDFs.
     pub fn viewer() -> Option<Entry> {
-        let mut query = Command::new("xdg-mime");
-        query
+        let asked = Command::new("xdg-mime")
             .args(["query", "default", "application/pdf"])
             .stdin(Stdio::null())
-            .stderr(Stdio::null());
-        crate::appimage::clean_child(&mut query);
-        let asked = query.output().ok()?;
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
         let id = String::from_utf8(asked.stdout).ok()?;
         let id = id.trim();
         if !id.ends_with(".desktop") || id.contains('/') {
@@ -941,15 +940,15 @@ pub(crate) mod linux {
     /// Start a viewer and leave it running on its own.
     pub fn start(command: &[String]) -> Result<(), String> {
         let (program, arguments) = command.split_first().ok_or("an empty command")?;
-        let mut cmd = Command::new(program);
-        cmd.args(arguments)
+        let mut child = Command::new(program)
+            .args(arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             // Not to be stopped along with this program from a terminal.
-            .process_group(0);
-        crate::appimage::clean_child(&mut cmd);
-        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+            .process_group(0)
+            .spawn()
+            .map_err(|e| e.to_string())?;
         let (tx, ended) = mpsc::channel();
         let waiting = std::thread::Builder::new()
             .name("viewer".into())

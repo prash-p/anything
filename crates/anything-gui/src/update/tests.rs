@@ -71,6 +71,10 @@ impl World {
             .put(&format!("{BASE}/anything-{version}.tar.gz"), ARCHIVE);
         self.shelf
             .put(&format!("{BASE}/anything-{version}.AppImage"), ARCHIVE);
+        self.shelf.put(
+            &format!("{BASE}/anything-{version}-anylinux.AppImage"),
+            ARCHIVE,
+        );
     }
 
     fn parts(&self) -> Parts {
@@ -221,7 +225,7 @@ fn each_installation_is_offered_its_own_download() {
         .as_deref(),
         Some("https://downloads.example/anything-0.3.0.tar.gz")
     );
-    // Two downloads for the same system: each copy gets the one that it
+    // Three downloads for the same system: each copy gets the one that it
     // came from.
     assert_eq!(
         offered(
@@ -233,6 +237,17 @@ fn each_installation_is_offered_its_own_download() {
         )
         .as_deref(),
         Some("https://downloads.example/anything-0.3.0.AppImage")
+    );
+    assert_eq!(
+        offered(
+            "linux-x86_64",
+            Installation::AnyLinuxAppImage(crate::appimage::Image {
+                path: "/home/me/Applications/Anything-anylinux.AppImage".into(),
+                unpacked: false,
+            })
+        )
+        .as_deref(),
+        Some("https://downloads.example/anything-0.3.0-anylinux.AppImage")
     );
     for mac in ["macos-aarch64", "macos-x86_64"] {
         assert_eq!(

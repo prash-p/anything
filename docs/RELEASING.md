@@ -305,64 +305,101 @@ packaging/macos/package.sh <folder with anything and anything-cli> dist
 
 ## The AppImage
 
-`packaging/linux/appimage.sh` builds a portable
-[AnyLinux AppImage](https://github.com/pkgforge-dev/Anylinux-AppImages) from
-the same two programs as the archive. The file is called
-`anything-<version>-x86_64.AppImage`: without `linux`, as the catalogue of
-AppImages asks, since there are AppImages for nothing else.
+`packaging/linux/appimage.sh` makes the AppImage from the same two programs
+as the archive: it lays them out as an application folder (`AppRun`, the
+menu entry, the icons, a description for software catalogues), packs that
+into a SquashFS image with `mksquashfs`, and puts the *runtime* in front of
+it — the small program that mounts the image when the file is started.
+Nothing has to be set up for it, and no other tool of the AppImage project
+is involved. The file is called `anything-<version>-x86_64.AppImage`:
+without `linux`, as the catalogue of AppImages asks, since there are
+AppImages for nothing else.
 
-Packaging runs inside a pinned Arch Linux container
-(`ghcr.io/pkgforge-dev/archlinux@sha256:…`) — on Arch Linux natively, or
-automatically via `docker`/`podman` on any other Linux host. Inside the
-container, a commit- and SHA-256-pinned `quick-sharun.sh` (which itself
-SHA-256-verifies `Anylinux-sharun`, `pkgforge-dev/appimagetool`, and
-`cross-libc-dlopen`) deploys:
+A few libraries go into the image, copied from the machine that builds it
+together with the licences of their packages: the ones that the window
+asks for by name under X11 and that a system can be without
+(`libxkbcommon-x11` and `libxkbcommon`, `libxcb-xkb`, `libXcursor`, `libXi`
+and what those two need). The script names them (`families`) and the
+packages they are in (`packages`); the workflow installs those. Nothing
+that every desktop has and that is tied to it goes in — no C library, no
+X11 or Wayland, no OpenGL — which is also what the
+[list](https://github.com/AppImageCommunity/pkg2appimage/blob/master/excludelist)
+of the AppImage project says. The program uses the libraries of the image
+only where the system has none of its own; `docs/ARCHITECTURE.md` says
+how.
 
-- `anything` and `anything-cli` behind `sharun` (`userland_execve` on the
-  bundled dynamic linker, keeping `/proc/self/exe` inside `$APPDIR/bin`
-  without setting `LD_LIBRARY_PATH`);
-- glibc, `ld-linux`, and the runtime libraries Anything `dlopen`s on X11 and
-  Wayland (`libX11`, `libxcb`, `libXcursor`, `libXi`, `libXrender`,
-  `libXfixes`, `libXext`, `libXrandr`, `libxkbcommon`, `libxkbcommon-x11`,
-  `xkeyboard-config`, `libwayland-client`, `libwayland-egl`,
-  `libwayland-cursor`, `libdbus-1` with the `libsystemd` stub,
-  `libfontconfig`, and the `libglvnd`/`libvulkan` dispatchers);
-- `USE_HOST_DRIVERS=1` (`cross-libc-dlopen` + `gl-fwd`/`egl-fwd`/`gles-fwd`)
-  so GPU drivers stay on the host and work across glibc/musl boundaries
-  without bundling Mesa/LLVM;
-- `uruntime` in front of a **hybrid SquashFS/DwarFS** payload
-  (`SQUASHFS_METADATA_SIDECAR=1`): a fixed 128 KiB SquashFS metadata sidecar
-  holding `.DirIcon`, `anything.desktop`, and a stub `AppRun` for
-  SquashFS-only thumbnailers and desktop integration tools, followed by the
-  DwarFS application payload.
+The runtime is not built here. It is the one that the AppImage project
+releases, [type2-runtime](https://github.com/AppImage/type2-runtime), and
+the script fetches it by the name of a dated release and uses it only if
+its SHA-256 is the one written in the script, so that every release of
+Anything is made with a runtime that somebody chose. To move to a later
+one:
 
-To update the pinned packaging toolchain:
+1. Pick a dated release there (not `continuous`, whose files change).
+2. Download `runtime-x86_64` and `runtime-aarch64` with their `.sig` files,
+   and check them against the project's key, `signing-pubkey.asc` in that
+   repository:
 
-1. Pick a commit of `pkgforge-dev/Anylinux-AppImages` for
-   `useful-tools/quick-sharun.sh`, compute its `sha256sum`, and update
-   `quick_sharun_rev` and `quick_sharun_sha256` in
-   `packaging/linux/appimage.sh`.
-2. Optionally pull a newer `ghcr.io/pkgforge-dev/archlinux:latest`, inspect
-   its digest (`docker inspect --format='{{index .RepoDigests 0}}'`), and
-   update `arch_image` in `packaging/linux/appimage.sh`.
-3. Rehearse a release without publishing (or run
-   `scripts/linux/appimage-test.sh`).
+   ```sh
+   gpg --import signing-pubkey.asc
+   gpg --verify runtime-x86_64.sig runtime-x86_64
+   ```
+
+3. Put the name of the release and the two checksums (`sha256sum`) into
+   `packaging/linux/appimage.sh`, and rehearse a release without
+   publishing.
+
+### The AnyLinux AppImage
+
+Alongside the traditional Type-2 AppImage, each release builds a portable
+[AnyLinux AppImage](https://github.com/pkgforge-dev/Anylinux-AppImages)
+(`anything-<version>-anylinux-x86_64.AppImage`) via
+`packaging/linux/appimage-anylinux.sh` and tests it with
+`scripts/linux/appimage-anylinux-test.sh`.
+
+- Packaging runs inside a digest-pinned Arch Linux container
+  (`ghcr.io/pkgforge-dev/archlinux@sha256:…`) via `docker` or `podman` so
+  staging under `/usr` and installing pkgforge's debloated LLVM-free Mesa
+  (`mesa-nano` + Vulkan drivers, including `softpipe` for driverless hosts)
+  is isolated and repeatable.
+- `quick-sharun.sh` and `get-debloated-pkgs.sh` are pinned to a specific
+  commit of `pkgforge-dev/Anylinux-AppImages` and verified by SHA-256.
+  `quick-sharun` bundles glibc, `ld-linux`, the windowing/keyboard/D-Bus/font
+  libraries, and minimal Mesa, wraps the binaries via `Anylinux-sharun`, and
+  packs a hybrid 128 KiB SquashFS metadata sidecar + DwarFS payload behind
+  `uruntime` (with no `UPINFO` embedded, so Anything's minisign updater
+  handles self-updates via the `"anylinux-appimage"` entry in `latest.json`).
+- To update the pinned Arch image or `Anylinux-AppImages` revision, update
+  `arch_image`, `anylinux_rev`, `quick_sharun_sha256`, and
+  `debloated_pkgs_sha256` in `packaging/linux/appimage-anylinux.sh`, and
+  rehearse a release without publishing.
 
 ### The catalogue of AppImages
 
 [appimage.github.io](https://appimage.github.io/) lists AppImages, and
-finds new ones in the releases of projects by itself. Its worker supports
-hybrid SquashFS/DwarFS AppImages: it mounts the 128 KiB SquashFS metadata
-sidecar to read `.desktop` and `.DirIcon`, extracts the DwarFS payload with a
-pinned `uruntime`, runs `appdir-lint.sh`, and launches the application on an
-800×600 Xvfb screen without a network.
+finds new ones in the releases of projects by itself. Before it lists one
+it starts it: on Ubuntu 22.04 as GitHub's machines have it, on a screen of
+800×600 that nobody sees (Xvfb), without a network, and with nothing
+installed for the application's sake. The application has to show a window
+within 30 seconds; a screenshot of it is read for error messages; the
+image's folder is looked through (`AppRun`, one menu entry that
+`desktop-file-validate` accepts, an icon); and the name of the file must
+not say `linux`. The scripts are in that repository under `code/`
+(`worker.sh`, `appdir-lint.sh`, `check-screenshot.sh`).
 
-Two things the catalogue remarks on are left as they are:
+Version 0.4.2 failed there because that machine has no
+`libxkbcommon-x11`, and the program ended before it had a window. What it
+takes to pass is now tested with every push
+(`scripts/linux/appimage-test.sh`, see `docs/ARCHITECTURE.md`), and has
+been tried the way the catalogue does it — see below. After a release,
+`/retest` as a comment on the catalogue's pull request for Anything has it
+tested again.
+
+Two things the test only remarks on are left as they are:
 
 - **No update information.** The image names no place to update from for
-  the general tools that update AppImages (`UPINFO` and `self-updater.hook`
-  are intentionally omitted); Anything looks for its new versions itself
-  (below).
+  the general tools that update AppImages; Anything looks for its new
+  versions itself (below).
 - **A dark window.** The catalogue would like applications to start in a
   light theme unless the desktop asks for a dark one. Anything follows the
   system where the window toolkit can tell what the system wants, which
@@ -370,12 +407,11 @@ Two things the catalogue remarks on are left as they are:
 
 An AppImage carries no signature of its own that anything here checks:
 what an installed copy believes is, as for every other download, the
-SHA-256 in the signed `latest.json`. Because `uruntime` uses the same ELF
-`AI\x02` magic bytes and `appimage_extracted_` naming as `type2-runtime`,
-existing installations upgrade in place to the AnyLinux AppImage without
-manual steps. Installed copies find the AppImage by what `latest.json` says
-it is, not by its name, so the name of the file can change between versions,
-as it did with 0.5.0.
+SHA-256 in the signed `latest.json`. The image also names no place to
+update from for the general tools that update AppImages; Anything looks
+for its new versions itself. Installed copies find the AppImage by what
+`latest.json` says it is, not by its name, so the name of the file can
+change between versions, as it did with 0.5.0.
 
 ## What has been tried, and what has not
 
