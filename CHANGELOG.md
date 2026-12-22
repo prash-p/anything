@@ -1,5 +1,22 @@
 # What changed
 
+## 0.12.0
+
+- **A portable AnyLinux AppImage is now included alongside the regular
+  Linux AppImage** ([#21](https://github.com/prash-p/anything/issues/21)).
+  `anything-0.12.0-anylinux-x86_64.AppImage` brings its own C library,
+  windowing libraries and minimal Mesa graphics drivers, and unpacks
+  itself automatically where FUSE is absent — so Anything runs on Linux
+  distributions with an older glibc (older than 2.35), musl distributions
+  such as Alpine, and minimal environments without host graphics drivers.
+  - The existing `anything-0.12.0-x86_64.AppImage` stays as it was.
+  - Both AppImages support `anything-cli` symlink dispatch and self-update
+    to their own matching download from `latest.json`.
+- **On Linux, interface fonts follow `XDG_DATA_HOME` and `XDG_DATA_DIRS`**
+  (falling back to `/usr/local/share` and `/usr/share`), so user-installed
+  fonts and distributions with non-standard data directories are picked up
+  automatically.
+
 ## 0.11.0
 
 - **A word is found inside the words of a file's text when no word begins
