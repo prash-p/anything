@@ -72,7 +72,8 @@ PowerPoint, OpenDocument, RTF, e-books, web pages, plain text and source code
   files you opened before come first.
 - **More than finding.** Select several results and open them, open one
   with another program, drag them into a folder or a letter, copy the
-  files themselves to paste them there, or move them to the trash.
+  files themselves to paste them there, cut them and paste them into
+  another folder of the results, or move them to the trash.
 - **Remembers your searches.** `↑` in the search box brings back what you
   searched for before, and a search you need again and again can be saved.
 - **Powerful when you need it.** Phrases, wildcards, regular expressions,
@@ -499,6 +500,31 @@ Right-click for what can be done with the selection, or use the keys:
   neither.
 - **Copy full path** (`Ctrl+Shift+C`) and **Copy name** copy text, one line
   for each selected file.
+- **Cut** (`Ctrl+X`) marks the selected files and folders to be moved:
+  they turn pale, and the status bar says how many are cut. Nothing
+  happens to them until they are pasted. **Paste into this folder** (for
+  a file, **Paste into its folder**; `Ctrl+V`) then moves them there,
+  folders with everything in them. With the key, they go into the one
+  selected folder, or the folder of the one selected file; with nothing
+  selected, into the folder the search is in (`in:` with its path).
+  - A name the folder has already is never written over without asking:
+    **Skip** leaves those where they are, **Keep both** brings them in
+    under a numbered name (`letter (2).txt`), and **Replace** moves what
+    is there to the trash first, where it can be put back from.
+    **Cancel** moves nothing, and what was cut stays cut.
+  - To another drive the files are copied and the originals removed once
+    the copy is whole; the status bar says how far that is, and `Esc`
+    stops it after the file it is at. On the same drive a move is a
+    renaming, so a file that is kept online stays as it is.
+  - `Esc` takes the cut back, and so does copying anything else, in
+    Anything or in another program: what is cut is also on the clipboard
+    as text, its paths, and `Ctrl+V` moves the files for as long as that
+    is what the clipboard holds. What was cut is forgotten when the
+    window is put away and when Anything quits. It is cut for Anything
+    alone: pasting in a file manager pastes nothing, and in an editor the
+    paths.
+  - The index hears of the move at once. (With text marked in the search
+    box, `Ctrl+X` and `Ctrl+V` cut and paste that text.)
 - **Rename…** (`F2`) asks for another name for the one selected file or
   folder, with the name marked up to its extension. It stays in its
   folder; a name that another file there has is refused, and nothing is
@@ -672,6 +698,8 @@ instead (the settings window shows the exact command and copies it for you).
 | drag with the mouse | take the result, or the selection it is part of, to another program |
 | `Ctrl+C` | copy the selected files themselves |
 | `Ctrl+Shift+C` | copy their full paths |
+| `Ctrl+X` | cut the selected files and folders, to move them |
+| `Ctrl+V` | move what was cut into the selected folder (or the folder of the selected file, or the one searched in) |
 | `F2` | rename the selected file or folder |
 | `Tab` | after `type:` or `ext:`, write out the first of the list under the search box |
 | `↑` in the search box, or `Alt+↓` | recent and saved searches |
@@ -680,7 +708,7 @@ instead (the settings window shows the exact command and copies it for you).
 | `Ctrl` + mouse wheel | make the page in the preview larger or smaller |
 | `Ctrl+P` | show or hide the preview |
 | `Ctrl+F` or `Ctrl+L` | back to the search box |
-| `Esc` | clear the search; in an empty box, put the window away |
+| `Esc` | take back what was cut; then clear the search; in an empty box, put the window away |
 | `F5` | check all folders for changes now |
 | `Ctrl+,` | settings |
 | `F1` | how to search: the words, the filters and these keys |

@@ -20,6 +20,7 @@ use crate::desktop::{Activation, Command, Desktop};
 use crate::dragout::{DragOut, Ended, Feedback};
 use crate::help::Help;
 use crate::icons::{self, Symbol};
+use crate::moving::{self, Answer};
 use crate::openwith::{self, Program};
 use crate::platform;
 use crate::preview::{PreviewAction, PreviewPane};
@@ -237,6 +238,25 @@ struct Renaming {
     fresh: bool,
 }
 
+/// What a paste that runs in the background has to say (see `paste_into`).
+enum PasteNews {
+    /// What moving would take, as far as looking at the files says; or why
+    /// nothing can go into the folder.
+    Planned(Result<moving::Plan, String>),
+    /// It is over, and this is what there is to say about it.
+    Done(Report),
+}
+
+/// A paste that is under way: what was cut is being looked at, asked
+/// about, or moved.
+struct Pasting {
+    /// What was cut when it was pasted, as `cut_text` had it.
+    of: String,
+    progress: Arc<moving::Progress>,
+    /// Since when it has been moving, once it is.
+    moving_since: Option<Instant>,
+}
+
 /// A search that has stood this long with results on screen is taken to be
 /// one that was meant.
 const SETTLED: Duration = Duration::from_millis(2500);
@@ -245,6 +265,9 @@ const OPEN_WITHOUT_ASKING: usize = 10;
 /// Doing something with more files than this at once says nothing about
 /// which of them the user is fond of.
 const USES_AT_ONCE: usize = 20;
+/// A move that is over sooner than this is not announced in the status
+/// bar: within one drive, files are moved in no time.
+const MOVING_SHOWN_AFTER: Duration = Duration::from_millis(400);
 /// Up to so many files are dragged out of the window at once. Each has to
 /// be looked at before it goes, and named to whatever takes it, while the
 /// window waits.
@@ -306,6 +329,24 @@ pub struct AnythingApp {
     confirm: Option<Confirm>,
     /// The file that is being renamed, while its new name is asked for.
     renaming: Option<Renaming>,
+    /// What was cut: it waits to be pasted into a folder, and is moved
+    /// there then. It is kept in the window alone, and for as long as the
+    /// window is up and nothing else was copied.
+    cut: Vec<Item>,
+    /// The text that cutting put on the clipboard, the paths of what was
+    /// cut. A paste that brings this text is about the files; one that
+    /// brings another says that something else was copied since.
+    cut_text: String,
+    /// The same of a cut that is over, moved or taken back: its paths may
+    /// be on the clipboard for a while yet, and are no text that anybody
+    /// wants pasted into the search box.
+    spent_text: String,
+    /// A paste that is under way, and what it has to say.
+    pasting: Option<Pasting>,
+    paste_news: (mpsc::Sender<PasteNews>, mpsc::Receiver<PasteNews>),
+    /// The question what to do about names that are taken in the folder,
+    /// while it is on screen: what is to be moved there.
+    taken: Option<moving::Plan>,
     /// The sheet that says how to search.
     help: Help,
     /// What can be written after `type:` and `ext:`, under the search box
@@ -425,6 +466,12 @@ impl AnythingApp {
             reports: mpsc::channel(),
             confirm: None,
             renaming: None,
+            cut: Vec::new(),
+            cut_text: String::new(),
+            spent_text: String::new(),
+            pasting: None,
+            paste_news: mpsc::channel(),
+            taken: None,
             help: Help::default(),
             complete: complete::List::default(),
             complete_at: None,
@@ -520,6 +567,12 @@ impl AnythingApp {
     /// Go to the background: the window disappears, the program stays.
     fn hide_window(&mut self, ctx: &egui::Context) {
         self.raise = None;
+        // What was cut was cut to be pasted now, and not when the window
+        // is next looked at. So with a question about it that is open.
+        if self.taken.take().is_some() {
+            self.pasting = None;
+        }
+        self.forget_cut();
         if self.can_hide {
             self.presence = Presence::Hidden;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -826,6 +879,21 @@ impl AnythingApp {
                 Err(failure) => self.toast(failure, true),
             }
         }
+        while let Ok(news) = self.paste_news.1.try_recv() {
+            match news {
+                PasteNews::Planned(plan) => self.planned(plan),
+                PasteNews::Done(report) => {
+                    self.pasting = None;
+                    let error = report.is_err();
+                    let (Ok(text) | Err(text)) = report;
+                    self.toast(text, error);
+                    if let Some(toast) = &mut self.toast {
+                        // Where they went is worth the time to read it.
+                        toast.lifetime = toast.lifetime.max(Duration::from_millis(3000));
+                    }
+                }
+            }
+        }
         if let Some(hint) = self.search.take_hint() {
             self.hint = Some(hint);
         }
@@ -844,6 +912,10 @@ impl AnythingApp {
                 }
                 Err(message) => self.last_error = Some(message),
             }
+        }
+        if self.pasting.is_some() {
+            // How far it has come is said in the status bar.
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.note_settled_search(ctx);
         // Keep the list current while files are indexed or change on disk.
@@ -1064,6 +1136,7 @@ impl AnythingApp {
         }
         let paths: Vec<&str> = items.iter().map(|item| item.path.as_str()).collect();
         ctx.copy_text(paths.join("\n"));
+        self.copied_other();
         self.note_search(true);
         self.toast(
             match items.len() {
@@ -1081,6 +1154,7 @@ impl AnythingApp {
         }
         let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
         ctx.copy_text(names.join("\n"));
+        self.copied_other();
         self.note_search(true);
         self.toast(
             match items.len() {
@@ -1097,6 +1171,7 @@ impl AnythingApp {
         if items.is_empty() {
             return;
         }
+        self.copied_other();
         self.note_search(true);
         let record =
             (self.state.favor_used && items.len() <= USES_AT_ONCE).then(|| self.engine.clone());
@@ -1125,6 +1200,209 @@ impl AnythingApp {
             }
             Some(Ok(text))
         });
+    }
+
+    /// Mark what is selected to be moved: to the folder it is pasted into.
+    /// Until then nothing happens to the files.
+    fn cut_files(&mut self, ctx: &egui::Context) {
+        let items = self.targets();
+        if items.is_empty() {
+            return;
+        }
+        self.note_search(true);
+        // The clipboard gets their paths. That is what cutting does to a
+        // clipboard, and it is how the key for pasting is heard at all: it
+        // arrives as the text that is pasted, and with nothing on the
+        // clipboard nothing arrives. (See `handle_keys`.)
+        let paths: Vec<&str> = items.iter().map(|item| item.path.as_str()).collect();
+        self.cut_text = paths.join("\n");
+        self.spent_text.clear();
+        ctx.copy_text(self.cut_text.clone());
+        self.results
+            .set_cut(items.iter().map(|item| item.id).collect());
+        let (what, them) = match items.as_slice() {
+            [one] => (one.name.clone(), "it"),
+            _ => (items_text(items.len()), "them"),
+        };
+        self.toast(
+            format!(
+                "{what} cut \u{2014} paste {them} into a folder ({}+V)",
+                platform::CMD
+            ),
+            false,
+        );
+        if let Some(toast) = &mut self.toast {
+            toast.lifetime = Duration::from_millis(3500);
+        }
+        self.cut = items;
+    }
+
+    /// What was cut stays where it is. Returns whether anything was cut.
+    fn forget_cut(&mut self) -> bool {
+        if !self.cut_text.is_empty() {
+            // The clipboard may well hold it still.
+            self.spent_text = std::mem::take(&mut self.cut_text);
+        }
+        self.results.set_cut(Default::default());
+        !std::mem::take(&mut self.cut).is_empty()
+    }
+
+    /// Something else was put on the clipboard here: nothing is cut any
+    /// more, and nothing that was is on the clipboard.
+    fn copied_other(&mut self) {
+        self.forget_cut();
+        self.spent_text.clear();
+    }
+
+    /// The folder that the key for pasting means: the one that is
+    /// selected, or the one that the one selected file is in; with nothing
+    /// selected, the folder that is being searched in.
+    fn paste_target(&mut self) -> Result<String, &'static str> {
+        match self.results.selected_count() {
+            0 => (!self.state.regex)
+                .then(|| searched_folder(&self.query))
+                .flatten()
+                .ok_or("Select the folder to paste into"),
+            1 => self
+                .targets()
+                .into_iter()
+                .next()
+                .and_then(|item| {
+                    if item.is_dir {
+                        Some(item.path)
+                    } else {
+                        split_path(&item.path).map(|(folder, _)| folder.to_string())
+                    }
+                })
+                .ok_or("Select the folder to paste into"),
+            _ => Err("Select one folder to paste into"),
+        }
+    }
+
+    /// The key for pasting: move what was cut to where the selection says.
+    fn paste(&mut self) {
+        match self.paste_target() {
+            Ok(folder) => self.paste_into(folder),
+            Err(why_not) => self.toast(why_not, true),
+        }
+    }
+
+    /// Move what was cut into this folder. First it is looked at, off this
+    /// thread: the folders may be on a slow drive. What comes of that is
+    /// taken up in `planned`.
+    fn paste_into(&mut self, folder: String) {
+        if self.cut.is_empty() {
+            return;
+        }
+        if self.pasting.is_some() {
+            self.toast("Files are still being moved", true);
+            return;
+        }
+        self.pasting = Some(Pasting {
+            of: self.cut_text.clone(),
+            progress: Arc::default(),
+            moving_since: None,
+        });
+        let paths: Vec<String> = self.cut.iter().map(|item| item.path.clone()).collect();
+        let (news, ctx) = (self.paste_news.0.clone(), self.ctx.clone());
+        let spawned = std::thread::Builder::new()
+            .name("paste".into())
+            .spawn(move || {
+                let _ = news.send(PasteNews::Planned(moving::plan(&paths, &folder)));
+                ctx.request_repaint();
+            });
+        if let Err(e) = spawned {
+            log::warn!("cannot start a thread: {e}");
+            self.pasting = None;
+        }
+    }
+
+    /// What was cut has been looked at: move it, ask first if names are
+    /// taken in the folder, or say why there is nothing to move.
+    fn planned(&mut self, plan: Result<moving::Plan, String>) {
+        // Taken back while it was looked at: then it is not moved.
+        let still_cut = self
+            .pasting
+            .as_ref()
+            .is_some_and(|pasting| !pasting.of.is_empty() && pasting.of == self.cut_text);
+        if !still_cut {
+            self.pasting = None;
+            return;
+        }
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(failure) => {
+                self.pasting = None;
+                self.toast(failure, true);
+                return;
+            }
+        };
+        if plan.steps.is_empty() {
+            self.pasting = None;
+            // What is gone cannot be pasted anywhere else either; what is
+            // only in the wrong place still can.
+            if plan.here + plan.into_itself == 0 {
+                self.forget_cut();
+            }
+            let report = moved_report(&plan, &moving::Moved::default());
+            let error = report.is_err();
+            let (Ok(text) | Err(text)) = report;
+            self.toast(text, error);
+        } else if plan.taken().next().is_some() {
+            self.taken = Some(plan);
+        } else {
+            // (No name is taken: there is nothing for the answer to be
+            // about.)
+            self.carry_out(plan, Answer::Skip);
+        }
+    }
+
+    /// Move what the plan says, off this thread, and tell the index.
+    fn carry_out(&mut self, plan: moving::Plan, answer: Answer) {
+        let Some(pasting) = &mut self.pasting else {
+            return;
+        };
+        pasting.moving_since = Some(Instant::now());
+        let progress = pasting.progress.clone();
+        // From here on they are no longer cut: they are on their way.
+        self.forget_cut();
+        let engine = self.engine.clone();
+        let (news, ctx) = (self.paste_news.0.clone(), self.ctx.clone());
+        let spawned = std::thread::Builder::new()
+            .name("paste".into())
+            .spawn(move || {
+                let outcome = moving::carry_out(&plan, answer, &progress, &|path| {
+                    let put_away = platform::move_to_trash(&[path.to_string()]);
+                    match put_away.reason {
+                        Some(reason) => Err(reason),
+                        None => Ok(()),
+                    }
+                });
+                // The index hears of it now: where the files were, where
+                // they are, and what made room for them.
+                let mut changed: Vec<std::path::PathBuf> = Vec::new();
+                for (from, to) in &outcome.moved {
+                    changed.extend([from.into(), to.into()]);
+                }
+                changed.extend(outcome.replaced.iter().map(std::path::PathBuf::from));
+                if outcome.failed > 0 {
+                    // A copy that could not be deleted where it was is in
+                    // both places.
+                    for step in &plan.steps {
+                        changed.extend([
+                            std::path::PathBuf::from(&step.from),
+                            std::path::Path::new(&plan.folder).join(&step.name),
+                        ]);
+                    }
+                }
+                engine.paths_changed(changed);
+                let _ = news.send(PasteNews::Done(moved_report(&plan, &outcome)));
+                ctx.request_repaint();
+            });
+        if let Err(e) = spawned {
+            log::warn!("cannot start a thread: {e}");
+            self.pasting = None;
+        }
     }
 
     /// Files leave the window with the pointer, or are on their way: begin
@@ -1271,6 +1549,7 @@ impl AnythingApp {
         if self.settings.is_open()
             || self.confirm.is_some()
             || self.renaming.is_some()
+            || self.taken.is_some()
             || self.help.is_open()
         {
             return;
@@ -1322,7 +1601,7 @@ impl AnythingApp {
         }
         // Copying means the text that is marked, if any is: in the preview
         // or, for whoever is not among the results, in the search box.
-        // Otherwise it means the files that are selected.
+        // Otherwise it means the files that are selected. So with cutting.
         let query_marked = focused == Some(search_box)
             && TextEdit::load_state(ctx, search_box)
                 .and_then(|state| state.cursor.char_range())
@@ -1341,6 +1620,10 @@ impl AnythingApp {
         let mut reveal = false;
         let mut copy = false;
         let mut copy_files = false;
+        let mut cut_files = false;
+        let mut paste = false;
+        let mut paste_spent = false;
+        let mut copied_since = false;
         let mut select_all = false;
         let mut escape = false;
         let mut recall = false;
@@ -1356,13 +1639,17 @@ impl AnythingApp {
             if input.consume_key(command_shift, Key::C) {
                 copy = true;
             }
-            if copies_files {
-                let before = input.events.len();
-                input
-                    .events
-                    .retain(|event| !matches!(event, egui::Event::Copy));
-                copy_files = input.events.len() != before;
-            }
+            let keys = clipboard_keys(
+                &mut input.events,
+                copies_files,
+                &self.cut_text,
+                &self.spent_text,
+            );
+            copy_files = keys.copy;
+            cut_files = keys.cut;
+            paste = keys.paste;
+            paste_spent = keys.spent;
+            copied_since = keys.copied_since;
             // All results, for whoever is among them; all of the text, for
             // whoever is at the text (the search box does that itself).
             if (self.in_list || focused != Some(search_box))
@@ -1489,8 +1776,38 @@ impl AnythingApp {
         if copy_files {
             self.copy_files();
         }
+        if cut_files {
+            self.cut_files(ctx);
+        }
+        if paste {
+            self.paste();
+        } else if paste_spent {
+            self.toast("Nothing is cut any more", false);
+        } else if copied_since {
+            let was_cut = self.forget_cut();
+            self.spent_text.clear();
+            if was_cut {
+                self.toast(
+                    "Something else was copied: what was cut stays where it is",
+                    false,
+                );
+                if let Some(toast) = &mut self.toast {
+                    toast.lifetime = Duration::from_millis(3500);
+                }
+            }
+        }
         if escape {
-            if !self.query.is_empty() {
+            // First what can be called off: files on their way to another
+            // drive, then files that were cut.
+            let moving = self
+                .pasting
+                .as_ref()
+                .filter(|pasting| pasting.moving_since.is_some());
+            if let Some(pasting) = moving {
+                pasting.progress.stop();
+            } else if self.forget_cut() {
+                self.toast("No longer cut", false);
+            } else if !self.query.is_empty() {
                 self.query.clear();
                 self.submit_search(false);
             } else if self.goes_to_background() {
@@ -1821,6 +2138,20 @@ impl AnythingApp {
                 .search
                 .pending_since
                 .is_some_and(|since| since.elapsed() > Duration::from_millis(200));
+            // Files on their way, if that takes long enough to be told.
+            let moving = self.pasting.as_ref().and_then(|pasting| {
+                let since = pasting.moving_since?;
+                (since.elapsed() >= MOVING_SHOWN_AFTER).then(|| pasting.progress.stand())
+            });
+            if let Some(stand) = moving {
+                ui.spinner();
+                ui.label(small(&moving_text(&stand), palette.dim))
+                    .on_hover_text(
+                        "Esc stops it: what has arrived stays there, and the rest is left \
+                         where it is.",
+                    );
+                ui.label(small("\u{B7}", palette.faint));
+            }
             if welcome {
                 ui.label(small(
                     concat!("Anything ", env!("CARGO_PKG_VERSION")),
@@ -1863,6 +2194,24 @@ impl AnythingApp {
                 for warning in &results.warnings {
                     ui.label(small(warning, palette.warning));
                 }
+            }
+            // What waits to be pasted: easy to forget, and Esc means it
+            // for as long as it does.
+            if !self.cut.is_empty() {
+                let (them, are) = match self.cut.len() {
+                    1 => ("it", "it is"),
+                    _ => ("them", "they are"),
+                };
+                ui.label(small(
+                    &format!("\u{B7}  {} cut", items_text(self.cut.len())),
+                    palette.warning,
+                ))
+                .on_hover_text(format!(
+                    "Select the folder to move {them} to, or a file in that folder, and \
+                     press {}+V; or right-click it and choose Paste. Esc leaves {them} \
+                     where {are}.",
+                    platform::CMD
+                ));
             }
 
             // Right: about the index.
@@ -2147,6 +2496,8 @@ impl AnythingApp {
                 RowAction::SearchIn(folder) => self.search_in_folder(&folder),
                 RowAction::Terminal(row) => self.terminal_at_row(row),
                 RowAction::Rename => self.ask_about_renaming(),
+                RowAction::Cut => self.cut_files(&ctx),
+                RowAction::Paste(folder) => self.paste_into(folder),
                 RowAction::CopyFiles => self.copy_files(),
                 RowAction::CopyPaths => self.copy_paths(&ctx),
                 RowAction::CopyNames => self.copy_names(&ctx),
@@ -2496,6 +2847,125 @@ impl AnythingApp {
         }
     }
 
+    /// Asks what to do about the names that are taken in the folder that
+    /// files are pasted into. Until it is answered nothing has moved, and
+    /// "Cancel" leaves it at that.
+    fn taken_question(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let Some(plan) = &self.taken else {
+            return;
+        };
+        let taken: Vec<&moving::Step> = plan.taken().collect();
+        let others = plan.steps.len() - taken.len();
+        // `Some(None)`: not at all.
+        let mut answer: Option<Option<Answer>> = None;
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(18));
+        let modal = egui::Modal::new(egui::Id::unique("taken")).frame(frame);
+        let response = modal.show(ctx, |ui| {
+            ui.set_width(460.0_f32.min(ctx.content_rect().width() - 72.0));
+            ui.heading(match taken.as_slice() {
+                [one] => format!(
+                    "This folder has a {} named \u{201C}{}\u{201D} already",
+                    one.taken.map_or("file", moving::Kind::word),
+                    one.name
+                ),
+                _ => format!(
+                    "This folder has {} of these names already",
+                    format_count(taken.len() as u64)
+                ),
+            });
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(small(
+                    &crate::results::shorten_home(&plan.folder),
+                    palette.dim,
+                ))
+                .truncate(),
+            );
+            ui.add_space(6.0);
+            const SHOWN: usize = 8;
+            if taken.len() > 1 {
+                for step in taken.iter().take(SHOWN) {
+                    ui.add(
+                        egui::Label::new(RichText::new(&step.name).color(palette.dim)).truncate(),
+                    );
+                }
+                if taken.len() > SHOWN {
+                    ui.label(
+                        RichText::new(format!(
+                            "\u{2026} and {} more",
+                            format_count((taken.len() - SHOWN) as u64)
+                        ))
+                        .color(palette.faint),
+                    );
+                }
+                ui.add_space(6.0);
+            }
+            let one = taken.len() == 1;
+            ui.label(format!(
+                "Replace moves {} to {}, to make room.",
+                if one {
+                    "the one in the folder"
+                } else {
+                    "the ones in the folder"
+                },
+                platform::TRASH
+            ));
+            ui.label(if one {
+                "Keep both gives the one that comes a number in its name."
+            } else {
+                "Keep both gives the ones that come a number in their names."
+            });
+            ui.label(if one {
+                "Skip leaves it where it is."
+            } else {
+                "Skip leaves them where they are."
+            });
+            if others > 0 {
+                ui.add_space(4.0);
+                ui.label(small(
+                    &format!(
+                        "{} whose {} free {} moved in any case.",
+                        items_text(others),
+                        if others == 1 { "name is" } else { "names are" },
+                        if others == 1 { "is" } else { "are" },
+                    ),
+                    palette.faint,
+                ));
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Replace").clicked() {
+                        answer = Some(Some(Answer::Replace));
+                    }
+                    if ui.button("Keep both").clicked() {
+                        answer = Some(Some(Answer::KeepBoth));
+                    }
+                    if ui.button("Skip").clicked() {
+                        answer = Some(Some(Answer::Skip));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(None);
+                    }
+                });
+            });
+        });
+        if answer.is_none() && response.should_close() {
+            answer = Some(None);
+        }
+        match (answer, self.taken.take()) {
+            (Some(Some(answer)), Some(plan)) => self.carry_out(plan, answer),
+            // Nothing happened, and what was cut is cut still.
+            (Some(_), _) => self.pasting = None,
+            // Not answered yet.
+            (None, plan) => self.taken = plan,
+        }
+        if answer.is_some() {
+            self.focus_search = true;
+        }
+    }
+
     /// Asked the first time the window is closed.
     fn closing_question(&mut self, ctx: &egui::Context, palette: &Palette) {
         if !self.asking_about_closing {
@@ -2779,6 +3249,245 @@ fn search_in(folder: &str) -> Option<String> {
     })
 }
 
+/// The one folder that this search looks in, if it names one by its whole
+/// path: `in:/mnt/video`, as "Search in this folder" writes it, with or
+/// without more to look for there. That is as near as a search comes to
+/// being in a folder, and it is where pasting goes while nothing is
+/// selected.
+fn searched_folder(search: &str) -> Option<String> {
+    use anything_core::query::{self, AtomKind};
+    let parsed = query::parse(search, &SearchOptions::default(), Now::system());
+    let mut places = parsed
+        .atoms()
+        .filter(|atom| matches!(atom.kind, AtomKind::In { .. }));
+    let (place, None) = (places.next()?, places.next()) else {
+        // Several places to look in are no one place to put things.
+        return None;
+    };
+    // The folder and nothing but it: not one of several, not all but it,
+    // not one or else something.
+    let alone = parsed
+        .groups
+        .iter()
+        .any(|group| matches!(group.alts.as_slice(), [only] if only == place));
+    let folder = match &place.kind {
+        AtomKind::In { any, none } if alone && !place.negated && none.is_empty() => {
+            match any.as_slice() {
+                [folder] => folder,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let path = match folder.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            directories::UserDirs::new()?
+                .home_dir()
+                .join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => std::path::PathBuf::from(folder),
+    };
+    // (A path that begins somewhere in the middle is the end of the paths
+    // of who knows how many folders.)
+    path.is_absolute()
+        .then(|| path.to_str().map(str::to_string))?
+}
+
+/// What the keys for the clipboard ask for in a frame, where they are
+/// about files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ClipboardKeys {
+    /// Copy the selected files.
+    copy: bool,
+    /// Cut the selected files.
+    cut: bool,
+    /// Move what was cut to where the selection says.
+    paste: bool,
+    /// The key for pasting, when what the clipboard holds was cut once and
+    /// is no longer.
+    spent: bool,
+    /// Something else is on the clipboard than anything that was cut.
+    copied_since: bool,
+}
+
+/// Take from the events of a frame the keys for the clipboard that are
+/// about files, and leave the ones that are about text to the text field
+/// that has the keyboard. `files_not_text`: copying and cutting are about
+/// the selected files (see `copy_means_files`). `cut_text`: what cutting
+/// put on the clipboard; empty while nothing is cut.
+///
+/// The key for pasting is not seen as a key: what comes is the text on the
+/// clipboard, for a text field to take. While that is the text that
+/// cutting put there, the key is about the files that were cut, and no
+/// text field's. Another text says that something else was copied since,
+/// as it does on every clipboard: then nothing is cut any more, and the
+/// text goes where text goes.
+///
+/// `spent_text`: the same of a cut that is over, because the files were
+/// moved or the cut was taken back. The clipboard holds it until something
+/// else is copied; it is the paths of files, which nobody means to write
+/// into the search box, so that paste is nobody's.
+fn clipboard_keys(
+    events: &mut Vec<egui::Event>,
+    files_not_text: bool,
+    cut_text: &str,
+    spent_text: &str,
+) -> ClipboardKeys {
+    let mut keys = ClipboardKeys::default();
+    if files_not_text {
+        events.retain(|event| match event {
+            egui::Event::Copy => {
+                keys.copy = true;
+                false
+            }
+            egui::Event::Cut => {
+                keys.cut = true;
+                false
+            }
+            _ => true,
+        });
+    }
+    events.retain(|event| match event {
+        egui::Event::Paste(text) if is_what_was_cut(text, cut_text) => {
+            keys.paste = true;
+            false
+        }
+        egui::Event::Paste(text) if is_what_was_cut(text, spent_text) => {
+            keys.spent = true;
+            false
+        }
+        egui::Event::Paste(_) | egui::Event::PasteImage(_) => {
+            keys.copied_since = true;
+            true
+        }
+        _ => true,
+    });
+    keys
+}
+
+/// Is the text that pasting brings the one that cutting put on the
+/// clipboard? (Some clipboards end a text with a line end of their own.)
+fn is_what_was_cut(pasted: &str, cut: &str) -> bool {
+    !cut.is_empty() && pasted.trim_end_matches(['\r', '\n', '\0']) == cut
+}
+
+/// What the status bar says of files that are being moved.
+fn moving_text(stand: &moving::Stand) -> String {
+    let mut text = String::from(if stand.copying {
+        "Moving to another drive"
+    } else {
+        "Moving"
+    });
+    if stand.total > 1 {
+        text.push_str(&format!(
+            "  {} of {}",
+            format_count(stand.at as u64),
+            format_count(stand.total as u64)
+        ));
+    }
+    if !stand.name.is_empty() {
+        let mut name: String = stand.name.chars().take(36).collect();
+        if name.len() < stand.name.len() {
+            name.push('\u{2026}');
+        }
+        text.push_str(&format!("  \u{B7}  {name}"));
+    }
+    text
+}
+
+/// What there is to say when files were pasted into a folder: what the
+/// plan found that cannot go, and what became of the rest. `Err` when
+/// something went wrong, for which the words stay longer and are red.
+fn moved_report(plan: &moving::Plan, outcome: &moving::Moved) -> Report {
+    let count = |number: usize| format_count(number as u64);
+    let moved = outcome.moved.len();
+    let wrong = outcome.failed + plan.gone + plan.into_itself;
+    // Nothing moved, for one reason: that reason, in a sentence.
+    if moved + outcome.skipped + outcome.left == 0 {
+        let reasons = [outcome.failed, plan.gone, plan.into_itself, plan.here];
+        if reasons.iter().filter(|&&reason| reason > 0).count() == 1 {
+            let many = reasons.iter().sum::<usize>() > 1;
+            return if plan.here > 0 {
+                Ok(if many {
+                    "They are in this folder already"
+                } else {
+                    "It is in this folder already"
+                }
+                .to_string())
+            } else if plan.into_itself > 0 {
+                Err("A folder cannot be moved into itself".to_string())
+            } else if plan.gone > 0 {
+                Err(if many {
+                    "What was cut no longer exists"
+                } else {
+                    "The file that was cut no longer exists"
+                }
+                .to_string())
+            } else {
+                Err(match (&outcome.reason, many) {
+                    (Some(reason), false) => reason.clone(),
+                    (Some(reason), true) => {
+                        format!(
+                            "{} could not be moved. {reason}",
+                            items_text(outcome.failed)
+                        )
+                    }
+                    (None, _) => "Nothing could be moved".to_string(),
+                })
+            };
+        }
+    }
+    let folder = crate::results::shorten_home(&plan.folder);
+    let name_of = |path: &str| split_path(path).map_or(path, |(_, name)| name).to_string();
+    let mut text = match outcome.moved.as_slice() {
+        [] => "Nothing was moved".to_string(),
+        [(from, to)] => {
+            let (was, is) = (name_of(from), name_of(to));
+            if was == is {
+                format!("{is} moved to {folder}")
+            } else {
+                format!("{was} moved to {folder} as {is}")
+            }
+        }
+        _ => format!("{} moved to {folder}", items_text(moved)),
+    };
+    // What else became of them, each in a few words.
+    let mut notes: Vec<String> = Vec::new();
+    if outcome.failed > 0 {
+        notes.push(format!("{} not", count(outcome.failed)));
+    }
+    if outcome.skipped > 0 {
+        notes.push(format!("{} skipped", count(outcome.skipped)));
+    }
+    if outcome.left > 0 {
+        notes.push(format!("stopped with {} to go", count(outcome.left)));
+    }
+    if plan.here > 0 {
+        notes.push(format!("{} already there", count(plan.here)));
+    }
+    if plan.gone > 0 {
+        notes.push(format!(
+            "{} no longer {}",
+            count(plan.gone),
+            if plan.gone == 1 { "exists" } else { "exist" }
+        ));
+    }
+    if plan.into_itself > 0 {
+        notes.push("a folder cannot be moved into itself".to_string());
+    }
+    if !notes.is_empty() {
+        text.push_str(&format!(" ({})", notes.join(", ")));
+    }
+    if let Some(reason) = &outcome.reason {
+        text.push_str(&format!(". {reason}"));
+    }
+    if wrong > 0 {
+        Err(text)
+    } else {
+        Ok(text)
+    }
+}
+
 /// How many characters of this name come before its extension: what is
 /// marked when the name is to be changed. All of the name of a folder,
 /// and of a file whose name is nothing but an extension (`.profile`).
@@ -2806,9 +3515,10 @@ fn items_text(count: usize) -> String {
     }
 }
 
-/// Whether the key for copying is about the selected files, and not about
-/// text that is marked: marked text of the preview always goes first, that
-/// of the search box only for whoever has not gone on to the results.
+/// Whether the keys for copying and cutting are about the selected files,
+/// and not about text that is marked: marked text of the preview always
+/// goes first, that of the search box only for whoever has not gone on to
+/// the results.
 fn copy_means_files(
     selected: usize,
     in_list: bool,
@@ -2970,6 +3680,7 @@ impl eframe::App for AnythingApp {
                                     PreviewAction::CopyPath => {
                                         if let Some(item) = self.item_of_row(row) {
                                             ctx.copy_text(item.path);
+                                            self.copied_other();
                                             self.toast("Path copied", false);
                                         }
                                     }
@@ -3032,6 +3743,7 @@ impl eframe::App for AnythingApp {
         self.closing_question(&ctx, &palette);
         self.confirm_question(&ctx, &palette);
         self.rename_question(&ctx, &palette);
+        self.taken_question(&ctx, &palette);
         if self.state.typo_tolerance != typo_tolerance || self.state.favor_used != favor_used {
             self.submit_search(true);
         }
@@ -3060,6 +3772,7 @@ impl eframe::App for AnythingApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn how_long_ago_is_said_in_two_words() {
@@ -3184,6 +3897,310 @@ mod tests {
         assert_eq!(name_without_extension("über.txt", false), 4);
         assert_eq!(name_without_extension("photos.2024", true), 11);
         assert_eq!(name_without_extension("", false), 0);
+    }
+
+    #[test]
+    fn the_keys_for_the_clipboard_are_about_files_or_left_to_the_text() {
+        let text = |text: &str| egui::Event::Text(text.to_string());
+        let paste = |text: &str| egui::Event::Paste(text.to_string());
+        let cut_text = "/home/me/a.txt\n/home/me/b";
+        let keys = |events: &[egui::Event], files_not_text: bool, cut_text: &str| {
+            let mut events = events.to_vec();
+            let keys = clipboard_keys(&mut events, files_not_text, cut_text, "");
+            (keys, events)
+        };
+        let since = ClipboardKeys {
+            copied_since: true,
+            ..ClipboardKeys::default()
+        };
+        let none = ClipboardKeys::default();
+
+        // Among the results, copying and cutting are about the files, and
+        // no text field hears of them.
+        let (asked, left) = keys(&[egui::Event::Cut, text("x")], true, "");
+        let cut = ClipboardKeys {
+            cut: true,
+            ..ClipboardKeys::default()
+        };
+        assert_eq!((asked, left), (cut, vec![text("x")]));
+        let (asked, left) = keys(&[egui::Event::Copy], true, "");
+        let copy = ClipboardKeys {
+            copy: true,
+            ..ClipboardKeys::default()
+        };
+        assert_eq!((asked, left), (copy, vec![]));
+        // With text marked they are the text field's.
+        let both = [egui::Event::Cut, egui::Event::Copy];
+        assert_eq!(
+            keys(&both, false, ""),
+            (ClipboardKeys::default(), both.to_vec())
+        );
+
+        // Nothing is cut: what is pasted is text for the search box.
+        let pasted = [paste(cut_text)];
+        assert_eq!(keys(&pasted, true, ""), (since, pasted.to_vec()));
+
+        // The clipboard holds what was cut: the key is about the files,
+        // wherever the keyboard is, and nothing is written anywhere.
+        for files_not_text in [true, false] {
+            let (asked, left) = keys(&pasted, files_not_text, cut_text);
+            let pastes = ClipboardKeys {
+                paste: true,
+                ..ClipboardKeys::default()
+            };
+            assert_eq!((asked, left), (pastes, vec![]));
+        }
+        // Also with the line end that some clipboards add.
+        let (asked, left) = keys(&[paste(&format!("{cut_text}\n"))], true, cut_text);
+        assert!(asked.paste && !asked.copied_since && left.is_empty());
+
+        // Something else was copied since: that is said, and the text (or
+        // the picture) is left for whoever takes it.
+        let other = [paste("/home/me/a.txt")];
+        assert_eq!(keys(&other, true, cut_text), (since, other.to_vec()));
+        let picture = [egui::Event::PasteImage(Arc::new(
+            egui::ColorImage::example(),
+        ))];
+        let (asked, left) = keys(&picture, true, cut_text);
+        assert!(asked.copied_since && !asked.paste && left.len() == 1);
+        // No key for pasting: nothing is concluded.
+        assert_eq!(keys(&[text("v")], true, cut_text), (none, vec![text("v")]));
+
+        // The paths of a cut that is over are still on the clipboard,
+        // after the files were moved or the cut was taken back: they are
+        // not written into the search box.
+        let mut events = pasted.to_vec();
+        let asked = clipboard_keys(&mut events, false, "", cut_text);
+        let spent = ClipboardKeys {
+            spent: true,
+            ..ClipboardKeys::default()
+        };
+        assert_eq!((asked, events), (spent, vec![]));
+        // What is cut now comes first, were it the same.
+        let mut events = pasted.to_vec();
+        assert!(clipboard_keys(&mut events, false, cut_text, cut_text).paste);
+        // And anything else is what was copied since.
+        let mut events = other.to_vec();
+        let asked = clipboard_keys(&mut events, false, "", cut_text);
+        assert_eq!((asked, events), (since, other.to_vec()));
+
+        assert!(is_what_was_cut("/a/b", "/a/b"));
+        assert!(is_what_was_cut("/a/b\r\n", "/a/b"));
+        assert!(!is_what_was_cut("/a/b c", "/a/b"));
+        assert!(!is_what_was_cut("/a", "/a/b"));
+        // Nothing is cut: nothing pasted is it, an empty clipboard neither.
+        assert!(!is_what_was_cut("", ""));
+        assert!(!is_what_was_cut("\n", ""));
+    }
+
+    #[test]
+    fn pasting_goes_to_the_folder_that_is_searched_in() {
+        // A whole path, as this system writes one.
+        let at = |inside: &str| {
+            if cfg!(windows) {
+                format!(r"C:\{}", inside.replace('/', r"\"))
+            } else {
+                format!("/{inside}")
+            }
+        };
+        let (video, music) = (at("mnt/video"), at("mnt/music"));
+        // As "Search in this folder" writes it, alone or with more.
+        assert_eq!(
+            searched_folder(&format!("in:{video} ")).as_deref(),
+            Some(video.as_str())
+        );
+        assert_eq!(
+            searched_folder(&format!("in:{video} holiday ext:mp4")).as_deref(),
+            Some(video.as_str())
+        );
+        for folder in ["home/me/My Documents", "home/me/a;b", "home/me/-drafts"] {
+            let folder = at(folder);
+            let search = search_in(&folder).unwrap() + "report";
+            assert_eq!(
+                searched_folder(&search).as_deref(),
+                Some(folder.as_str()),
+                "{search}"
+            );
+        }
+        // The home folder, written short.
+        let home = directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+        if let Some(home) = home {
+            let music = home.join("Music");
+            assert_eq!(
+                searched_folder("in:~/Music").map(PathBuf::from),
+                Some(music)
+            );
+            assert_eq!(searched_folder("in:~").map(PathBuf::from), Some(home));
+        }
+        // No one folder: none, a name, the end of a path, several, all
+        // but one, one or else something, and not in one.
+        for search in [
+            String::new(),
+            "holiday".to_string(),
+            "in:video".to_string(),
+            "in:projects/atlas".to_string(),
+            format!("in:{video};{music}"),
+            format!("in:{video};!{}", at("mnt/video/tmp")),
+            format!("in:{video} in:{music}"),
+            format!("in:{video} | holiday"),
+            format!("-in:{video}"),
+            format!("in:!{video}"),
+            format!("folder:{video}"),
+        ] {
+            assert_eq!(searched_folder(&search), None, "{search}");
+        }
+        // A path without its drive is not a whole one where drives are.
+        #[cfg(windows)]
+        assert_eq!(searched_folder(r"in:\mnt\video"), None);
+    }
+
+    #[test]
+    fn what_became_of_pasted_files_is_said_in_a_line() {
+        use moving::{Moved, Plan};
+        let folder = if cfg!(windows) {
+            r"D:\archive"
+        } else {
+            "/mnt/archive"
+        };
+        let path = |inside: &str| anything_core::table::join_path(folder, inside);
+        let plan = |here: usize, gone: usize, into_itself: usize| Plan {
+            folder: folder.to_string(),
+            here,
+            gone,
+            into_itself,
+            ..Plan::default()
+        };
+        let moved = |names: &[(&str, &str)]| Moved {
+            moved: names
+                .iter()
+                .map(|(was, is)| (format!("/desk/{was}"), path(is)))
+                .collect(),
+            ..Moved::default()
+        };
+        let none = Moved::default();
+
+        // All of it went.
+        assert_eq!(
+            moved_report(&plan(0, 0, 0), &moved(&[("a.txt", "a.txt")])),
+            Ok(format!("a.txt moved to {folder}"))
+        );
+        assert_eq!(
+            moved_report(&plan(0, 0, 0), &moved(&[("a.txt", "a.txt"), ("b", "b")])),
+            Ok(format!("2 items moved to {folder}"))
+        );
+        // Under another name, when both were kept.
+        assert_eq!(
+            moved_report(&plan(0, 0, 0), &moved(&[("a.txt", "a (2).txt")])),
+            Ok(format!("a.txt moved to {folder} as a (2).txt"))
+        );
+
+        // Nothing to move, for one reason.
+        assert_eq!(
+            moved_report(&plan(1, 0, 0), &none),
+            Ok("It is in this folder already".to_string())
+        );
+        assert_eq!(
+            moved_report(&plan(3, 0, 0), &none),
+            Ok("They are in this folder already".to_string())
+        );
+        assert_eq!(
+            moved_report(&plan(0, 0, 1), &none),
+            Err("A folder cannot be moved into itself".to_string())
+        );
+        assert_eq!(
+            moved_report(&plan(0, 1, 0), &none),
+            Err("The file that was cut no longer exists".to_string())
+        );
+        assert_eq!(
+            moved_report(&plan(0, 2, 0), &none),
+            Err("What was cut no longer exists".to_string())
+        );
+        // One that could not be moved says why, and that is all.
+        let failed = |failed: usize| Moved {
+            failed,
+            reason: Some("Cannot move a.txt: no room".to_string()),
+            ..Moved::default()
+        };
+        assert_eq!(
+            moved_report(&plan(0, 0, 0), &failed(1)),
+            Err("Cannot move a.txt: no room".to_string())
+        );
+        assert_eq!(
+            moved_report(&plan(0, 0, 0), &failed(3)),
+            Err("3 items could not be moved. Cannot move a.txt: no room".to_string())
+        );
+
+        // Some went and some did not: how many of each, and the reason.
+        let mixed = Moved {
+            skipped: 2,
+            failed: 1,
+            reason: Some("Cannot move c: no room".to_string()),
+            ..moved(&[("a.txt", "a.txt"), ("b", "b")])
+        };
+        assert_eq!(
+            moved_report(&plan(1, 1, 0), &mixed),
+            Err(format!(
+                "2 items moved to {folder} (1 not, 2 skipped, 1 already there, 1 no longer \
+                 exists). Cannot move c: no room"
+            ))
+        );
+        // Skipped ones are no failure, and neither is stopping.
+        let skipped = Moved {
+            skipped: 1,
+            ..moved(&[("a.txt", "a.txt")])
+        };
+        assert_eq!(
+            moved_report(&plan(0, 0, 0), &skipped),
+            Ok(format!("a.txt moved to {folder} (1 skipped)"))
+        );
+        let all_skipped = Moved {
+            skipped: 2,
+            ..Moved::default()
+        };
+        assert_eq!(
+            moved_report(&plan(0, 0, 0), &all_skipped),
+            Ok("Nothing was moved (2 skipped)".to_string())
+        );
+        let stopped = Moved {
+            left: 3,
+            ..moved(&[("a.txt", "a.txt")])
+        };
+        assert_eq!(
+            moved_report(&plan(0, 0, 0), &stopped),
+            Ok(format!("a.txt moved to {folder} (stopped with 3 to go)"))
+        );
+        // Several reasons and nothing moved.
+        assert_eq!(
+            moved_report(&plan(1, 0, 1), &none),
+            Err(
+                "Nothing was moved (1 already there, a folder cannot be moved into itself)"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn files_on_their_way_are_told_in_the_status_bar() {
+        let stand = |at, total, copying, name: &str| moving::Stand {
+            at,
+            total,
+            copying,
+            name: name.to_string(),
+        };
+        assert_eq!(
+            moving_text(&stand(1, 1, false, "letter.txt")),
+            "Moving  \u{B7}  letter.txt"
+        );
+        assert_eq!(
+            moving_text(&stand(2, 1500, true, "IMG_0001.jpg")),
+            "Moving to another drive  2 of 1,500  \u{B7}  IMG_0001.jpg"
+        );
+        // A name of any length has its place.
+        let long = "ä".repeat(80);
+        let text = moving_text(&stand(1, 1, true, &long));
+        assert!(text.ends_with('\u{2026}'), "{text}");
+        assert_eq!(text.chars().filter(|&c| c == 'ä').count(), 36);
+        assert_eq!(moving_text(&stand(0, 0, false, "")), "Moving");
     }
 
     #[test]

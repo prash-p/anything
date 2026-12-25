@@ -144,10 +144,14 @@ pub enum RowAction {
     Terminal(usize),
     /// Give the one selected file another name.
     Rename,
+    /// Mark the files to be moved to where they are pasted.
+    Cut,
     /// Put the files themselves on the clipboard.
     CopyFiles,
     CopyPaths,
     CopyNames,
+    /// Move what was cut into this folder.
+    Paste(String),
     Trash,
     /// Leave this folder out of the index.
     Exclude(String),
@@ -159,6 +163,9 @@ pub enum RowAction {
 /// How far the pointer has to go with the button down before the files
 /// under it are taken along: farther than a hand trembles in a click.
 const DRAG_DISTANCE: f32 = 8.0;
+/// How much is left of the colours of a row that was cut: it is on its way
+/// out of its folder, and looks it, as in a file manager.
+const CUT_OPACITY: f32 = 0.42;
 /// A list that a finger let go of goes on if it was moving at least this
 /// fast, and never faster than that: points a second.
 const SLOWEST_FLICK: f32 = 80.0;
@@ -226,6 +233,8 @@ pub struct ResultsView {
     engine: Arc<Engine>,
     set: Option<Arc<ResultSet>>,
     selection: Selection,
+    /// The entries that were cut and wait to be pasted.
+    cut: HashSet<u64>,
     /// The row whose menu was opened, and the entry that was there then.
     menu_of: Option<(usize, u64)>,
     /// A drag out of the window was begun with the button that is down.
@@ -270,6 +279,7 @@ impl ResultsView {
             engine,
             set: None,
             selection: Selection::default(),
+            cut: HashSet::new(),
             menu_of: None,
             drag_begun: false,
             finger_scroll: 0.0,
@@ -332,6 +342,12 @@ impl ResultsView {
         self.rows.clear();
         self.snippets.clear();
         self.pool.clear();
+    }
+
+    /// These entries were cut, and no others: they are shown as such, and
+    /// the menu of a row offers to paste them.
+    pub fn set_cut(&mut self, ids: HashSet<u64>) {
+        self.cut = ids;
     }
 
     /// Forget cached row details (the index changed).
@@ -541,12 +557,16 @@ impl ResultsView {
                     let hit = set.results.hits[index];
                     let info = self.row_info(hit.id);
                     row.set_selected(self.selection.contains(index));
+                    let cut = self.cut.contains(&hit.id);
                     // Where the snippet goes; it is painted after all cells
                     // so that it can run underneath the other columns.
                     let mut snippet_at: Option<egui::Pos2> = None;
 
                     // Name, with the snippet underneath.
                     row.col(|ui| {
+                        if cut {
+                            ui.set_opacity(CUT_OPACITY);
+                        }
                         let cell = ui.max_rect();
                         let line_y = if two_lines {
                             cell.top() + 5.0
@@ -607,6 +627,9 @@ impl ResultsView {
                     });
                     // Folder.
                     row.col(|ui| {
+                        if cut {
+                            ui.set_opacity(CUT_OPACITY);
+                        }
                         if let Some(info) = &info {
                             let cell = ui.max_rect();
                             let line_y = if two_lines {
@@ -627,6 +650,9 @@ impl ResultsView {
                     });
                     // Type.
                     row.col(|ui| {
+                        if cut {
+                            ui.set_opacity(CUT_OPACITY);
+                        }
                         if let Some(info) = &info {
                             let cell = ui.max_rect();
                             let line_y = if two_lines {
@@ -645,6 +671,9 @@ impl ResultsView {
                     });
                     // Size.
                     row.col(|ui| {
+                        if cut {
+                            ui.set_opacity(CUT_OPACITY);
+                        }
                         if let Some(info) = &info {
                             let cell = ui.max_rect();
                             let line_y = if two_lines {
@@ -660,6 +689,9 @@ impl ResultsView {
                     });
                     // Modified.
                     row.col(|ui| {
+                        if cut {
+                            ui.set_opacity(CUT_OPACITY);
+                        }
                         if let Some(info) = &info {
                             let cell = ui.max_rect();
                             let line_y = if two_lines {
@@ -690,8 +722,9 @@ impl ResultsView {
                                 );
                                 job.wrap =
                                     egui::text::TextWrapping::truncate_at_width(wide.width());
-                                let painter =
+                                let mut painter =
                                     egui::Painter::new(ui.ctx().clone(), ui.layer_id(), wide);
+                                painter.set_opacity(ui.opacity());
                                 let galley = painter.layout_job(job);
                                 painter.galley(origin, galley, palette.dim);
                             }
@@ -856,6 +889,7 @@ impl ResultsView {
             );
         }
         ui.separator();
+        item(ui, actions, &counted("Cut"), command("X"), RowAction::Cut);
         item(
             ui,
             actions,
@@ -881,6 +915,30 @@ impl ResultsView {
             None,
             RowAction::CopyNames,
         );
+        // Where what was cut is to go: into the one folder that is asked,
+        // or into the folder of the one file. It is always there to be
+        // seen, and can be chosen once something was cut.
+        if let (false, Some(info)) = (many, info) {
+            let (folder, label) = if info.info.is_dir {
+                (Some(info.path.as_str()), "Paste into this folder")
+            } else {
+                (
+                    split_path(&info.path).map(|(folder, _)| folder),
+                    "Paste into its folder",
+                )
+            };
+            if let Some(folder) = folder {
+                let button = egui::Button::new(label).shortcut_text(format!("{}+V", platform::CMD));
+                let waiting = self.cut.len();
+                let asked = ui.add_enabled(waiting > 0, button).on_disabled_hover_text(
+                    "Cut files or folders first: they are moved to where they are pasted",
+                );
+                if asked.clicked() {
+                    actions.push(RowAction::Paste(folder.to_string()));
+                    ui.close();
+                }
+            }
+        }
         ui.separator();
         if !many {
             item(
