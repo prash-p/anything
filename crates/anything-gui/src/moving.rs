@@ -17,7 +17,11 @@
 //!   when everything in the folder is; a copy that did not get that far is
 //!   taken away again.
 //!
-//! Both steps look at files, which takes its time on a slow drive: the
+//! A move that was made can be taken back: [`take_back`] moves everything
+//! to where it was, by the same rules, and has what had made room brought
+//! back from where deleted files are kept.
+//!
+//! All of them look at files, which takes its time on a slow drive: the
 //! window calls them from a background thread.
 
 use std::collections::HashSet;
@@ -114,6 +118,52 @@ pub struct Moved {
     pub reason: Option<String>,
     /// How many were not begun because the user said stop.
     pub left: usize,
+}
+
+impl Moved {
+    /// What there is to take back of it, if anything was moved.
+    pub fn made(&self) -> Option<Made> {
+        (!self.moved.is_empty()).then(|| Made {
+            moved: self.moved.clone(),
+            replaced: self.replaced.clone(),
+        })
+    }
+}
+
+/// A move that was made, as much of it as taking it back needs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Made {
+    /// What was moved: where it was, and where it is now.
+    pub moved: Vec<(String, String)>,
+    /// What made room for something of its name, and is where deleted
+    /// files are kept.
+    pub replaced: Vec<String>,
+}
+
+/// What became of a move that was to be taken back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Back {
+    /// What is back: where it had been moved to, and where it is again.
+    pub back: Vec<(String, String)>,
+    /// What had made room for one of them and is in its folder again.
+    pub restored: Vec<String>,
+    /// What had made room and could not be brought back: it is still
+    /// where deleted files are kept.
+    pub put_away: Vec<String>,
+    /// How many are no longer where they were moved to.
+    pub gone: usize,
+    /// How many stay where they are because, where they were, something
+    /// else has their name now.
+    pub taken: usize,
+    /// How many could not be moved back, and why the first of them could
+    /// not.
+    pub failed: usize,
+    pub reason: Option<String>,
+    /// How many were not begun because the user said stop.
+    pub stopped: usize,
+    /// What is where the move put it and can be taken back yet: what was
+    /// not begun, and what could not go back for now.
+    pub left: Option<Made>,
 }
 
 /// How far a move has come, for whoever watches it, and the way to stop it.
@@ -327,6 +377,97 @@ pub fn carry_out(
         }
         arrived.insert(step.name.to_lowercase());
         outcome.moved.push((step.from.clone(), now));
+    }
+    outcome
+}
+
+/// Take a move back: everything goes to where it was, the last that was
+/// moved first. Nothing is written over on the way back either: where
+/// something else has the name by now, the file stays where the move put
+/// it, and so it does when the folder it was in is gone. Those can be
+/// taken back yet, when what is in their way has gone. What had made room
+/// for a file comes back once that file has left.
+///
+/// `bring_back` is given the paths that were replaced and brings what was
+/// at them back from where deleted files are kept, as far as it can; it
+/// returns the ones that are back.
+pub fn take_back(
+    made: &Made,
+    progress: &Progress,
+    bring_back: &dyn Fn(&[String]) -> Vec<String>,
+) -> Back {
+    let mut outcome = Back::default();
+    progress.total.store(made.moved.len(), Ordering::Relaxed);
+    let replaced: HashSet<&str> = made.replaced.iter().map(String::as_str).collect();
+    // What had made room for the ones that are back.
+    let mut wanted_back: Vec<String> = Vec::new();
+    // The ones that stay for now, the last first.
+    let mut stay: Vec<&(String, String)> = Vec::new();
+    // How many of them, counted from the first, are still to go.
+    let mut to_go = made.moved.len();
+    while to_go > 0 {
+        if progress.stopped() {
+            break;
+        }
+        let pair = &made.moved[to_go - 1];
+        let (was, is) = pair;
+        let name = split_path(was).map_or(was.as_str(), |(_, name)| name);
+        progress.begin(made.moved.len() - to_go + 1, name);
+        let mut fail = |reason: String| {
+            outcome.failed += 1;
+            outcome.reason.get_or_insert(reason);
+        };
+        if std::fs::symlink_metadata(is).is_err() {
+            outcome.gone += 1;
+        } else if std::fs::symlink_metadata(was).is_ok() {
+            outcome.taken += 1;
+            stay.push(pair);
+        } else if !split_path(was).is_some_and(|(folder, _)| Path::new(folder).is_dir()) {
+            fail(format!(
+                "Cannot put {name} back: the folder it was in no longer exists"
+            ));
+            stay.push(pair);
+        } else {
+            match move_one(is, was, name, progress) {
+                Ok(()) => {
+                    outcome.back.push((is.clone(), was.clone()));
+                    if replaced.contains(is.as_str()) {
+                        wanted_back.push(is.clone());
+                    }
+                }
+                // (This one is still where the move put it.)
+                Err(Failure::Stopped) => break,
+                Err(Failure::Because(reason)) => {
+                    fail(reason);
+                    stay.push(pair);
+                }
+            }
+        }
+        to_go -= 1;
+    }
+    if !wanted_back.is_empty() {
+        let back = bring_back(&wanted_back);
+        let (restored, put_away): (Vec<String>, Vec<String>) = wanted_back
+            .into_iter()
+            .partition(|path| back.contains(path));
+        outcome.restored = restored;
+        outcome.put_away = put_away;
+    }
+    outcome.stopped = to_go;
+    // In the order they were moved in, as before.
+    let moved: Vec<(String, String)> = made.moved[..to_go]
+        .iter()
+        .chain(stay.into_iter().rev())
+        .cloned()
+        .collect();
+    if !moved.is_empty() {
+        let replaced = made
+            .replaced
+            .iter()
+            .filter(|path| moved.iter().any(|(_, is)| is == *path))
+            .cloned()
+            .collect();
+        outcome.left = Some(Made { moved, replaced });
     }
     outcome
 }
@@ -1234,5 +1375,326 @@ mod tests {
         assert_eq!(stopped, Err(Failure::Stopped));
         assert!(place.names("other").is_empty());
         assert!(place.has("drive/tree/top.txt"));
+    }
+
+    /// Nothing had made room: asking for it back is a mistake of the test.
+    fn nothing_to_bring_back(paths: &[String]) -> Vec<String> {
+        panic!("{paths:?} were to be brought back");
+    }
+
+    #[test]
+    fn a_move_that_is_taken_back_leaves_everything_as_it_was() {
+        let place = Place::new();
+        let letter = place.file("desk/letter.txt", "dear all");
+        let photos = place.folder("desk/photos");
+        place.file("desk/photos/2024/one.jpg", "1");
+        let notes = place.file("shelf/notes.txt", "from the shelf");
+        place.file("archive/notes.txt", "was in the archive");
+        let archive = place.folder("archive");
+
+        // From two folders, and one of them under another name than it had.
+        let planned = plan(&[letter.clone(), photos.clone(), notes.clone()], &archive).unwrap();
+        let outcome = go(&planned, Answer::KeepBoth);
+        assert_eq!(
+            place.names("archive"),
+            ["letter.txt", "notes (2).txt", "notes.txt", "photos"]
+        );
+        let made = outcome.made().unwrap();
+        assert_eq!(made.moved, outcome.moved);
+        // (Nothing was moved: there is nothing to take back.)
+        assert_eq!(Moved::default().made(), None);
+
+        let progress = Progress::default();
+        let outcome = take_back(&made, &progress, &nothing_to_bring_back);
+        assert_eq!(
+            outcome,
+            Back {
+                // The last first.
+                back: vec![
+                    (place.path("archive/notes (2).txt"), notes),
+                    (place.path("archive/photos"), photos),
+                    (place.path("archive/letter.txt"), letter),
+                ],
+                ..Back::default()
+            }
+        );
+        assert_eq!(progress.stand().total, 3);
+        assert_eq!(place.names("archive"), ["notes.txt"]);
+        assert_eq!(
+            place.text("archive/notes.txt").as_deref(),
+            Some("was in the archive")
+        );
+        assert_eq!(place.names("desk"), ["letter.txt", "photos"]);
+        assert_eq!(place.text("desk/letter.txt").as_deref(), Some("dear all"));
+        assert_eq!(place.text("desk/photos/2024/one.jpg").as_deref(), Some("1"));
+        assert_eq!(place.names("shelf"), ["notes.txt"]);
+        assert_eq!(
+            place.text("shelf/notes.txt").as_deref(),
+            Some("from the shelf")
+        );
+    }
+
+    #[test]
+    fn what_had_made_room_comes_back_when_the_move_is_taken_back() {
+        let place = Place::new();
+        let planned = taken(&place);
+        let bin = place.folder("bin");
+        let put_away = |path: &str| -> Result<(), String> {
+            let (_, name) = split_path(path).unwrap();
+            std::fs::rename(path, join_path(&bin, name)).map_err(|e| e.to_string())
+        };
+        let moved = carry_out(&planned, Answer::Replace, &Progress::default(), &put_away);
+        let made = moved.made().unwrap();
+        assert_eq!(made.replaced.len(), 2);
+
+        // Of the two that had made room, only the letter can be found.
+        let asked: RefCell<Vec<String>> = RefCell::default();
+        let bring_back = |paths: &[String]| -> Vec<String> {
+            asked.borrow_mut().extend(paths.iter().cloned());
+            let letter = place.path("archive/letter.txt");
+            // What had taken their names has left by now.
+            for path in paths {
+                assert!(std::fs::symlink_metadata(path).is_err(), "{path}");
+            }
+            std::fs::rename(join_path(&bin, "letter.txt"), &letter).unwrap();
+            vec![letter]
+        };
+        let outcome = take_back(&made, &Progress::default(), &bring_back);
+        assert_eq!(outcome.back.len(), 3);
+        assert_eq!((outcome.gone, outcome.taken, outcome.failed), (0, 0, 0));
+        assert_eq!(outcome.left, None);
+        // The one that had not made room for anything is not asked for.
+        assert_eq!(
+            *asked.borrow(),
+            [
+                place.path("archive/photos"),
+                place.path("archive/letter.txt")
+            ]
+        );
+        assert_eq!(outcome.restored, [place.path("archive/letter.txt")]);
+        assert_eq!(outcome.put_away, [place.path("archive/photos")]);
+        assert_eq!(place.names("archive"), ["letter.txt"]);
+        assert_eq!(
+            place.text("archive/letter.txt").as_deref(),
+            Some("the old letter")
+        );
+        assert_eq!(place.names("desk"), ["free.txt", "letter.txt", "photos"]);
+        assert_eq!(
+            place.text("desk/letter.txt").as_deref(),
+            Some("the new letter")
+        );
+        assert_eq!(place.names("desk/photos"), ["new.jpg"]);
+        assert_eq!(place.names("bin"), ["photos"]);
+    }
+
+    #[test]
+    fn nothing_is_written_over_on_the_way_back_either() {
+        let place = Place::new();
+        let files: Vec<String> = ["desk/taken.txt", "desk/gone.txt", "shelf/homeless.txt"]
+            .iter()
+            .map(|inside| place.file(inside, "moved"))
+            .collect();
+        let fine = place.file("desk/fine.txt", "moved");
+        place.file("archive/old.txt", "the old one");
+        let archive = place.folder("archive");
+        let mut all = files.clone();
+        all.extend([fine.clone(), place.file("desk/old.txt", "the new one")]);
+        let planned = plan(&all, &archive).unwrap();
+        let moved = carry_out(&planned, Answer::Replace, &Progress::default(), &|path| {
+            std::fs::remove_file(path).map_err(|e| e.to_string())
+        });
+        assert_eq!((moved.moved.len(), moved.replaced.len()), (5, 1));
+        let made = moved.made().unwrap();
+
+        // Since then: another file has the name of the first where it was,
+        // the second was deleted, the folder of the third is gone, and the
+        // one that replaced another cannot leave the folder it is in.
+        place.file("desk/taken.txt", "somebody else's");
+        std::fs::remove_file(place.path("archive/gone.txt")).unwrap();
+        std::fs::remove_dir(place.path("shelf")).unwrap();
+        place.file("desk/old.txt", "in the way");
+
+        let outcome = take_back(&made, &Progress::default(), &nothing_to_bring_back);
+        assert_eq!(outcome.back, [(place.path("archive/fine.txt"), fine)]);
+        assert_eq!((outcome.gone, outcome.taken, outcome.failed), (1, 2, 1));
+        let reason = outcome.reason.clone().unwrap();
+        assert!(
+            reason.contains("homeless.txt") && reason.contains("no longer exists"),
+            "{reason}"
+        );
+        // Nobody said stop. What is in the way now may not be for ever:
+        // those can be taken back yet, with what one of them replaced;
+        // not the one that is gone.
+        assert_eq!(outcome.stopped, 0);
+        let left = outcome.left.clone().unwrap();
+        let names = |pairs: &[(String, String)]| -> Vec<String> {
+            pairs
+                .iter()
+                .map(|(was, _)| split_path(was).unwrap().1.to_string())
+                .collect()
+        };
+        assert_eq!(names(&left.moved), ["taken.txt", "homeless.txt", "old.txt"]);
+        assert_eq!(left.replaced, made.replaced);
+        // What stays where the move put it, stays as it is; what took a
+        // name in the meantime does too. And what had made room is not
+        // asked for while its successor is where it was.
+        assert_eq!(
+            place.names("archive"),
+            ["homeless.txt", "old.txt", "taken.txt"]
+        );
+        assert_eq!(place.text("archive/taken.txt").as_deref(), Some("moved"));
+        assert_eq!(
+            place.text("archive/old.txt").as_deref(),
+            Some("the new one")
+        );
+        assert_eq!(
+            place.text("desk/taken.txt").as_deref(),
+            Some("somebody else's")
+        );
+        assert_eq!(place.text("desk/old.txt").as_deref(), Some("in the way"));
+        assert_eq!(place.names("desk"), ["fine.txt", "old.txt", "taken.txt"]);
+        assert!(!place.has("shelf"));
+
+        // The names are free again, and the folder is there: the rest goes
+        // back when asked again, and what had made room comes back.
+        std::fs::remove_file(place.path("desk/taken.txt")).unwrap();
+        std::fs::remove_file(place.path("desk/old.txt")).unwrap();
+        place.folder("shelf");
+        let rest = take_back(&left, &Progress::default(), &|paths| {
+            assert_eq!(paths, [place.path("archive/old.txt")]);
+            place.file("archive/old.txt", "the old one");
+            paths.to_vec()
+        });
+        assert_eq!(rest.back.len(), 3);
+        assert_eq!(
+            (rest.gone, rest.taken, rest.failed, rest.left.is_some()),
+            (0, 0, 0, false)
+        );
+        assert_eq!(rest.restored, [place.path("archive/old.txt")]);
+        assert_eq!(place.names("archive"), ["old.txt"]);
+        assert_eq!(place.names("desk"), ["fine.txt", "old.txt", "taken.txt"]);
+        assert_eq!(place.text("desk/old.txt").as_deref(), Some("the new one"));
+        assert_eq!(place.names("shelf"), ["homeless.txt"]);
+    }
+
+    #[test]
+    fn taking_back_that_is_stopped_can_be_gone_on_with() {
+        let place = Place::new();
+        let files: Vec<String> = (1..=4)
+            .map(|number| place.file(&format!("desk/{number}.txt"), "new"))
+            .collect();
+        place.file("archive/2.txt", "old");
+        let archive = place.folder("archive");
+        let bin = place.folder("bin");
+        let planned = plan(&files, &archive).unwrap();
+        let moved = carry_out(&planned, Answer::Replace, &Progress::default(), &|path| {
+            std::fs::rename(path, join_path(&bin, "2.txt")).map_err(|e| e.to_string())
+        });
+        let made = moved.made().unwrap();
+        assert_eq!(made.replaced, [place.path("archive/2.txt")]);
+
+        // Stopped before it began: all of it is left to take back.
+        let progress = Progress::default();
+        progress.stop();
+        let outcome = take_back(&made, &progress, &nothing_to_bring_back);
+        assert_eq!(
+            outcome,
+            Back {
+                stopped: 4,
+                left: Some(made.clone()),
+                ..Back::default()
+            }
+        );
+        assert_eq!(place.names("archive").len(), 4);
+
+        // Stopped on the way: what is back stays there, and what is left
+        // is said, with what had made room for it.
+        let (progress, seen) = (Progress::default(), Progress::default());
+        let outcome = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // (As a person does who sees the first ones arrive.)
+                while !place.has("desk/4.txt") && !seen.stopped() {
+                    std::thread::yield_now();
+                }
+                progress.stop();
+            });
+            let outcome = take_back(&made, &progress, &nothing_to_bring_back_yet);
+            seen.stop();
+            outcome
+        });
+        let left = outcome.left.clone().unwrap_or_default();
+        assert_eq!(outcome.back.len() + left.moved.len(), 4, "{outcome:?}");
+        assert_eq!(outcome.stopped, left.moved.len());
+        assert_eq!((outcome.gone, outcome.taken, outcome.failed), (0, 0, 0));
+        assert_eq!(left.moved, made.moved[..left.moved.len()]);
+        for (was, is) in &left.moved {
+            assert!(Path::new(is).exists() && !Path::new(was).exists());
+        }
+        for (was, is) in &outcome.back {
+            assert!(Path::new(is).exists() && !Path::new(was).exists());
+        }
+        // The second had replaced another: that is known for as long as
+        // it is not back.
+        let second_left = left.moved.len() >= 2;
+        assert_eq!(left.replaced.len(), usize::from(second_left));
+
+        // The rest, when asked again.
+        let rest = take_back(&left, &Progress::default(), &|paths| {
+            std::fs::rename(join_path(&bin, "2.txt"), &paths[0]).unwrap();
+            paths.to_vec()
+        });
+        assert_eq!(rest.back.len(), left.moved.len());
+        assert_eq!(rest.left, None);
+        assert_eq!(place.names("desk"), ["1.txt", "2.txt", "3.txt", "4.txt"]);
+        if second_left {
+            assert_eq!(rest.restored, [place.path("archive/2.txt")]);
+            assert_eq!(place.text("archive/2.txt").as_deref(), Some("old"));
+        }
+    }
+
+    /// For a test that may or may not get as far as the one that had
+    /// replaced another: then that one is not found.
+    fn nothing_to_bring_back_yet(_: &[String]) -> Vec<String> {
+        Vec::new()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_move_to_another_drive_is_taken_back_as_a_copy_too() {
+        use std::os::unix::fs::MetadataExt;
+        let place = Place::new();
+        let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
+            eprintln!("no second drive here: not tested");
+            return;
+        };
+        let drive = |path: &Path| std::fs::metadata(path).unwrap().dev();
+        if drive(other.path()) == drive(&place.root) {
+            eprintln!("no second drive here: not tested");
+            return;
+        }
+        let there = other.path().to_str().unwrap().to_string();
+        let tree = tree(&place);
+        let dated = |path: &str| std::fs::metadata(path).unwrap().modified().unwrap();
+        let before = dated(&place.path("drive/tree/top.txt"));
+        let planned = plan(std::slice::from_ref(&tree), &there).unwrap();
+        let made = go(&planned, Answer::Skip).made().unwrap();
+        assert!(place.names("drive").is_empty());
+
+        let progress = Progress::default();
+        let outcome = take_back(&made, &progress, &nothing_to_bring_back);
+        assert_eq!(outcome.back, [(join_path(&there, "tree"), tree)]);
+        assert!(progress.stand().copying);
+        assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
+        assert_eq!(place.text("drive/tree/top.txt").as_deref(), Some("top"));
+        assert_eq!(
+            place.text("drive/tree/sub/deep/leaf.txt").as_deref(),
+            Some("leaf")
+        );
+        assert!(Path::new(&place.path("drive/tree/empty")).is_dir());
+        assert_eq!(
+            std::fs::read_link(place.path("drive/tree/link")).unwrap(),
+            Path::new("top.txt")
+        );
+        assert_eq!(dated(&place.path("drive/tree/top.txt")), before);
     }
 }

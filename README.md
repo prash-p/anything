@@ -73,7 +73,8 @@ PowerPoint, OpenDocument, RTF, e-books, web pages, plain text and source code
 - **More than finding.** Select several results and open them, open one
   with another program, drag them into a folder or a letter, copy the
   files themselves to paste them there, cut them and paste them into
-  another folder of the results, or move them to the trash.
+  another folder of the results (and take that back), or move them to
+  the trash.
 - **Remembers your searches.** `↑` in the search box brings back what you
   searched for before, and a search you need again and again can be saved.
 - **Powerful when you need it.** Phrases, wildcards, regular expressions,
@@ -525,6 +526,26 @@ Right-click for what can be done with the selection, or use the keys:
     paths.
   - The index hears of the move at once. (With text marked in the search
     box, `Ctrl+X` and `Ctrl+V` cut and paste that text.)
+- **Undo move** (`Ctrl+Z`) takes the last move back, for two minutes
+  after it: the status bar offers it for as long, and so does the menu of
+  any result. Everything goes back to the folder it was in and to the
+  name it had, the same way it came — from another drive as a copy, with
+  the status bar saying how far it is and `Esc` stopping it; what is left
+  then can still be taken back.
+  - What **Replace** had moved to the trash comes back from there once
+    its place is free again. On a Mac a program cannot look into the
+    Trash: there it stays, and Anything says so.
+  - Nothing is written over on the way back either. A file stays where
+    the move put it if something else has its old name by now, or if the
+    folder it was in is gone; one that was deleted since is not missed.
+    Anything says what could not be put back, and goes on offering it:
+    once the name is free again, `Ctrl+Z` puts the file back.
+  - Once you have typed in the search box after the move, `Ctrl+Z` there
+    takes back what you typed, as everywhere; among the results, and from
+    the menu and the status bar, it is still the move.
+  - Only a move is taken back, and only the last one. Renaming a file or
+    moving one to the trash ends the offer, as do two minutes and
+    quitting Anything.
 - **Rename…** (`F2`) asks for another name for the one selected file or
   folder, with the name marked up to its extension. It stays in its
   folder; a name that another file there has is refused, and nothing is
@@ -700,6 +721,7 @@ instead (the settings window shows the exact command and copies it for you).
 | `Ctrl+Shift+C` | copy their full paths |
 | `Ctrl+X` | cut the selected files and folders, to move them |
 | `Ctrl+V` | move what was cut into the selected folder (or the folder of the selected file, or the one searched in) |
+| `Ctrl+Z` | take that move back, for two minutes after it (once you have typed again: among the results) |
 | `F2` | rename the selected file or folder |
 | `Tab` | after `type:` or `ext:`, write out the first of the list under the search box |
 | `↑` in the search box, or `Alt+↓` | recent and saved searches |
