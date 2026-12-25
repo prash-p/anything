@@ -1,6 +1,6 @@
 # What changed
 
-## Unreleased
+## 0.13.0
 
 - **Files and folders can be cut and pasted, to move them**
   ([#42](https://github.com/prash-p/anything/issues/42)). **Cut**
@@ -17,12 +17,31 @@
   - `Esc` takes the cut back, as does copying something else. What was
     cut is forgotten when the window is put away or Anything quits.
   - The index knows the new places at once.
-  - **Undo move** (`Ctrl+Z`, the menu of a result, or the status bar)
-    takes the last move back for two minutes after it: everything goes
-    to where it was and to the name it had, and what **Replace** had put
-    in the trash comes back from there (on a Mac it stays in the Trash,
-    and that is said). Nothing is written over on the way back: where a
-    name is taken by now, the file stays where the move put it.
+- **A move can be taken back.** **Undo move** (`Ctrl+Z`, the menu of a
+  result, or the status bar) takes the last move back for two minutes
+  after it.
+  - Everything goes to the folder it was in and to the name it had; from
+    another drive as a copy, which `Esc` stops.
+  - What **Replace** had put in the trash comes back from there. On a
+    Mac it stays in the Trash, and that is said.
+  - Nothing is written over on the way back: where a name is taken by
+    now, the file stays where the move put it, and can be taken back
+    once the name is free.
+  - In the search box `Ctrl+Z` is about the move until something is
+    typed there, and about the typing after that; among the results it
+    is always the move. Renaming a file or moving one to the trash ends
+    the offer.
+- **For programs that are built on `anything-core`** — nothing changes
+  for Anything itself:
+  - **A recogniser of text that the program brings along.** Text in
+    scans and pictures was read by the system (Windows, macOS) or by
+    Tesseract, each reached from the engine itself. A program can now
+    hand the engine a recogniser of its own (`ocr::HostRecognizer`, with
+    `Recognizer::hosted`), as an app for Android does, whose recogniser
+    only the app can call.
+  - **The crate builds by itself.** It asks for the `std` feature of
+    `log`, which it uses and so far got from the other crates of a
+    program.
 
 ## 0.12.0
 
