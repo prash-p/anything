@@ -89,6 +89,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Cmd+Shift+C", "Copy their full paths"),
     ("Cmd+X", "Cut the selected files, to move them"),
     ("Cmd+V", "Move what was cut into the selected folder"),
+    ("Cmd+Z", "Take that move back (for two minutes)"),
     ("F2", "Rename the selected file"),
     ("\u{2191} in the search box", "Recent and saved searches"),
     ("Cmd+D", "Keep this search, or no longer"),

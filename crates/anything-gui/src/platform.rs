@@ -564,6 +564,80 @@ pub fn move_to_trash(paths: &[String]) -> Trashed {
     outcome
 }
 
+/// Bring back from the trash what was at these paths when it went there:
+/// of several that were at one path, the one that went last. Returns the
+/// paths that have their file again. A path that something else is at by
+/// now is left alone, and so is everything where the trash cannot be
+/// looked into, as on a Mac.
+pub fn put_back_from_trash(paths: &[String]) -> Vec<String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let in_trash = match trash::os_limited::list() {
+            Ok(items) => items,
+            Err(e) => {
+                log::warn!("cannot look into the trash: {e}");
+                return Vec::new();
+            }
+        };
+        paths
+            .iter()
+            .filter(|path| {
+                let Some(item) = last_put_away(&in_trash, Path::new(path)) else {
+                    log::warn!("{path} is not found in the trash");
+                    return false;
+                };
+                match trash::os_limited::restore_all([item.clone()]) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        log::warn!("cannot bring {path} back from the trash: {e}");
+                        false
+                    }
+                }
+            })
+            .cloned()
+            .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = paths;
+        Vec::new()
+    }
+}
+
+/// Of what is in the trash, the last that went there from `path`.
+#[cfg(not(target_os = "macos"))]
+fn last_put_away<'a>(
+    in_trash: &'a [trash::TrashItem],
+    path: &Path,
+) -> Option<&'a trash::TrashItem> {
+    let name = path.file_name()?;
+    // The trash knows a file by the folder it was in as the system calls
+    // it, which need not be how it was written here.
+    let folder = path.parent()?;
+    let folder = folder
+        .canonicalize()
+        .unwrap_or_else(|_| folder.to_path_buf());
+    // (Windows takes capital and small letters in a name for one.)
+    let same_name = |other: &std::ffi::OsStr| {
+        if cfg!(windows) {
+            other.to_string_lossy().to_lowercase() == name.to_string_lossy().to_lowercase()
+        } else {
+            other == name
+        }
+    };
+    in_trash
+        .iter()
+        .filter(|item| same_name(&item.name))
+        .filter(|item| {
+            item.original_parent == folder
+                || item
+                    .original_parent
+                    .canonicalize()
+                    .is_ok_and(|parent| parent == folder)
+        })
+        .max_by_key(|item| item.time_deleted)
+}
+
 /// These paths, each once, without the ones that lie inside another of
 /// them: a folder takes what is in it along, so that is not to be moved a
 /// second time. (By the folders above each path, and not each against
@@ -944,6 +1018,56 @@ mod tests {
 
         // They are in the trash, and not deleted. (Where the trash can be
         // looked into; they are taken out again so that none pile up.)
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mine: Vec<trash::TrashItem> = trash::os_limited::list()
+                .unwrap()
+                .into_iter()
+                .filter(|item| item.name.to_string_lossy().starts_with(&mark))
+                .collect();
+            assert_eq!(mine.len(), 2, "{mine:?}");
+            trash::os_limited::purge_all(mine).unwrap();
+        }
+    }
+
+    #[test]
+    fn what_went_to_the_trash_last_is_what_comes_back_from_it() {
+        if !may_touch_the_desktop() {
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        // (Not what the test above calls its files: both look for theirs
+        // in the one trash.)
+        let mark = format!("anything-back-{}", std::process::id());
+        let file = root.join(format!("{mark} back.txt"));
+        let other = root.join(format!("{mark} other.txt"));
+        // Two of one name went from this folder, one after the other.
+        std::fs::write(&file, "the first").unwrap();
+        assert_eq!(move_to_trash(&[text(&file)]).failed, 0);
+        // (The trash keeps the time to the second.)
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(&file, "the second").unwrap();
+        std::fs::write(&other, "another").unwrap();
+        assert_eq!(move_to_trash(&[text(&file), text(&other)]).failed, 0);
+        assert!(!file.exists() && !other.exists());
+
+        let never = root.join("never-was.txt");
+        let back = put_back_from_trash(&[text(&file), text(&never)]);
+        // On a Mac the trash cannot be looked into: nothing comes back,
+        // and that is said.
+        if cfg!(target_os = "macos") {
+            assert!(back.is_empty());
+            return;
+        }
+        assert_eq!(back, [text(&file)]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "the second");
+        assert!(!other.exists());
+        // While something is at the path, nothing is put there.
+        assert!(put_back_from_trash(&[text(&file)]).is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "the second");
+
+        // (Taken out again, so that none pile up.)
         #[cfg(not(target_os = "macos"))]
         {
             let mine: Vec<trash::TrashItem> = trash::os_limited::list()

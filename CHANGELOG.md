@@ -17,6 +17,12 @@
   - `Esc` takes the cut back, as does copying something else. What was
     cut is forgotten when the window is put away or Anything quits.
   - The index knows the new places at once.
+  - **Undo move** (`Ctrl+Z`, the menu of a result, or the status bar)
+    takes the last move back for two minutes after it: everything goes
+    to where it was and to the name it had, and what **Replace** had put
+    in the trash comes back from there (on a Mac it stays in the Trash,
+    and that is said). Nothing is written over on the way back: where a
+    name is taken by now, the file stays where the move put it.
 
 ## 0.12.0
 

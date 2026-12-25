@@ -845,6 +845,21 @@ The window is an immediate-mode egui application.
   again. Both run on a thread of their own and tell the window through a
   channel; afterwards `Engine::paths_changed` is told of both places.
 
+  What was moved is kept for two minutes (`Undo` in `app.rs`), and
+  `take_back` moves it to where it was: the pairs of the move the other
+  way round, the last first, by the same rules — a name that is taken by
+  now is not written over, another drive is a copy. What had made room
+  comes back from the trash once the file that replaced it has left:
+  `platform::put_back_from_trash` looks the trash through for what went
+  there from that path last (on Windows and where the desktop keeps a
+  trash by the freedesktop rules; macOS shows a program nothing of its
+  Trash, so there it is said where the file is). What a taking back did
+  not get to because it was stopped, and what could not go back for now,
+  is left to be taken back still. The key
+  is the one a text field takes typing back with: it is about the move
+  among the results, and in the search box until something is typed
+  there (`undo_means_the_move`).
+
   What is cut is a list in `app.rs` and, as text, on the clipboard. The
   toolkit hands over what `Ctrl+V` pastes only as text, and says nothing
   at all when the clipboard holds none, so the key means "move the
@@ -1185,8 +1200,9 @@ takes notes.
   to see that the system's certificates are consulted the way they should
   be, on Windows in particular.
 
-- Two tests in `crates/anything-gui/src/platform.rs` move real files to
-  the trash and put real files on the clipboard, and read both back. They
+- Three tests in `crates/anything-gui/src/platform.rs` move real files
+  to the trash, bring one back from it, and put real files on the
+  clipboard, and read each back. They
   change what belongs to whoever sits at the computer, so they run only
   where `ANYTHING_TEST_DESKTOP` is set, as it is in CI. (A Linux build
   machine has no desktop, hence no clipboard: there the clipboard test
@@ -1196,7 +1212,8 @@ takes notes.
   which a file is replaced, a copy that breaks off half-way. The way to
   another drive is tested twice: by calling the copying itself, and, on
   Linux where `/dev/shm` is another file system than the one for
-  temporary files, by really moving there and back.
+  temporary files, by really moving there and back. Taking a move back
+  is tested the same way.
 - The keys of the list of searches are tested by running the toolkit
   without a window and handing it key presses (`recall.rs`).
 - Dragging out is tested by dragging: the scripts in `scripts/drag` start

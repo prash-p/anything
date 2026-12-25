@@ -152,6 +152,8 @@ pub enum RowAction {
     CopyNames,
     /// Move what was cut into this folder.
     Paste(String),
+    /// Take the last move back.
+    TakeBack,
     Trash,
     /// Leave this folder out of the index.
     Exclude(String),
@@ -235,6 +237,8 @@ pub struct ResultsView {
     selection: Selection,
     /// The entries that were cut and wait to be pasted.
     cut: HashSet<u64>,
+    /// There is a move that can be taken back.
+    offers_undo: bool,
     /// The row whose menu was opened, and the entry that was there then.
     menu_of: Option<(usize, u64)>,
     /// A drag out of the window was begun with the button that is down.
@@ -280,6 +284,7 @@ impl ResultsView {
             set: None,
             selection: Selection::default(),
             cut: HashSet::new(),
+            offers_undo: false,
             menu_of: None,
             drag_begun: false,
             finger_scroll: 0.0,
@@ -348,6 +353,12 @@ impl ResultsView {
     /// the menu of a row offers to paste them.
     pub fn set_cut(&mut self, ids: HashSet<u64>) {
         self.cut = ids;
+    }
+
+    /// Whether there is a move that can be taken back: the menu of a row
+    /// offers it then.
+    pub fn set_offers_undo(&mut self, offered: bool) {
+        self.offers_undo = offered;
     }
 
     /// Forget cached row details (the index changed).
@@ -938,6 +949,11 @@ impl ResultsView {
                     ui.close();
                 }
             }
+        }
+        // The last move, while it can be taken back: whatever the menu
+        // was asked for on, it is about the files that were moved.
+        if self.offers_undo {
+            item(ui, actions, "Undo move", command("Z"), RowAction::TakeBack);
         }
         ui.separator();
         if !many {

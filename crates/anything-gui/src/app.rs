@@ -243,8 +243,10 @@ enum PasteNews {
     /// What moving would take, as far as looking at the files says; or why
     /// nothing can go into the folder.
     Planned(Result<moving::Plan, String>),
-    /// It is over, and this is what there is to say about it.
-    Done(Report),
+    /// It is over: this is what there is to say about it, and what of it
+    /// can be taken back. (Of a move that was being taken back: what is
+    /// left to take back.)
+    Done(Report, Option<moving::Made>),
 }
 
 /// A paste that is under way: what was cut is being looked at, asked
@@ -255,6 +257,19 @@ struct Pasting {
     progress: Arc<moving::Progress>,
     /// Since when it has been moving, once it is.
     moving_since: Option<Instant>,
+    /// It is a move that is being taken back.
+    back: bool,
+}
+
+/// The last move, for as long as it can be taken back.
+struct Undo {
+    made: moving::Made,
+    /// Until when it is offered.
+    until: Instant,
+    /// The search as it stood when the files had been moved. Whoever has
+    /// typed since and is typing still means the typing with the key that
+    /// takes things back.
+    query: String,
 }
 
 /// A search that has stood this long with results on screen is taken to be
@@ -268,6 +283,10 @@ const USES_AT_ONCE: usize = 20;
 /// A move that is over sooner than this is not announced in the status
 /// bar: within one drive, files are moved in no time.
 const MOVING_SHOWN_AFTER: Duration = Duration::from_millis(400);
+/// For so long after a move it can be taken back. Long enough to see that
+/// it was a mistake; not so long that the key would take back what nobody
+/// remembers having done.
+const TAKEN_BACK_WITHIN: Duration = Duration::from_secs(120);
 /// Up to so many files are dragged out of the window at once. Each has to
 /// be looked at before it goes, and named to whatever takes it, while the
 /// window waits.
@@ -347,6 +366,8 @@ pub struct AnythingApp {
     /// The question what to do about names that are taken in the folder,
     /// while it is on screen: what is to be moved there.
     taken: Option<moving::Plan>,
+    /// The last move, while it can be taken back (see `offered_undo`).
+    undo: Option<Undo>,
     /// The sheet that says how to search.
     help: Help,
     /// What can be written after `type:` and `ext:`, under the search box
@@ -472,6 +493,7 @@ impl AnythingApp {
             pasting: None,
             paste_news: mpsc::channel(),
             taken: None,
+            undo: None,
             help: Help::default(),
             complete: complete::List::default(),
             complete_at: None,
@@ -882,10 +904,21 @@ impl AnythingApp {
         while let Ok(news) = self.paste_news.1.try_recv() {
             match news {
                 PasteNews::Planned(plan) => self.planned(plan),
-                PasteNews::Done(report) => {
-                    self.pasting = None;
+                PasteNews::Done(report, made) => {
+                    let back = self.pasting.take().is_some_and(|pasting| pasting.back);
                     let error = report.is_err();
-                    let (Ok(text) | Err(text)) = report;
+                    let (Ok(mut text) | Err(mut text)) = report;
+                    if let Some(made) = made {
+                        if !back && !error {
+                            // Said when it matters: now.
+                            text.push_str(&format!("  \u{B7}  {}+Z takes it back", platform::CMD));
+                        }
+                        self.undo = Some(Undo {
+                            made,
+                            until: Instant::now() + TAKEN_BACK_WITHIN,
+                            query: self.query.clone(),
+                        });
+                    }
                     self.toast(text, error);
                     if let Some(toast) = &mut self.toast {
                         // Where they went is worth the time to read it.
@@ -916,6 +949,11 @@ impl AnythingApp {
         if self.pasting.is_some() {
             // How far it has come is said in the status bar.
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if let Some(undo) = self.offered_undo() {
+            // What offers it goes from the status bar when it is over.
+            let left = undo.until.saturating_duration_since(Instant::now());
+            ctx.request_repaint_after(left + Duration::from_millis(50));
         }
         self.note_settled_search(ctx);
         // Keep the list current while files are indexed or change on disk.
@@ -1109,6 +1147,8 @@ impl AnythingApp {
     }
 
     fn rename_item(&mut self, item: Item, name: String) {
+        // The last thing done to files is no longer the move.
+        self.undo = None;
         self.used(std::slice::from_ref(&item));
         self.note_search(true);
         let engine = self.engine.clone();
@@ -1302,6 +1342,7 @@ impl AnythingApp {
             of: self.cut_text.clone(),
             progress: Arc::default(),
             moving_since: None,
+            back: false,
         });
         let paths: Vec<String> = self.cut.iter().map(|item| item.path.clone()).collect();
         let (news, ctx) = (self.paste_news.0.clone(), self.ctx.clone());
@@ -1396,7 +1437,73 @@ impl AnythingApp {
                     }
                 }
                 engine.paths_changed(changed);
-                let _ = news.send(PasteNews::Done(moved_report(&plan, &outcome)));
+                let report = moved_report(&plan, &outcome);
+                let _ = news.send(PasteNews::Done(report, outcome.made()));
+                ctx.request_repaint();
+            });
+        if let Err(e) = spawned {
+            log::warn!("cannot start a thread: {e}");
+            self.pasting = None;
+        }
+    }
+
+    /// The move that can be taken back, if there is one and it is not too
+    /// long ago.
+    fn offered_undo(&mut self) -> Option<&Undo> {
+        if self
+            .undo
+            .as_ref()
+            .is_some_and(|undo| undo.until <= Instant::now())
+        {
+            self.undo = None;
+        }
+        self.undo.as_ref()
+    }
+
+    /// Take the last move back: everything goes to where it was, off this
+    /// thread, and the index is told.
+    fn take_back(&mut self) {
+        if self.pasting.is_some() {
+            self.toast("Files are still being moved", true);
+            return;
+        }
+        if self.offered_undo().is_none() {
+            return;
+        }
+        let Some(Undo { made, .. }) = self.undo.take() else {
+            return;
+        };
+        let progress: Arc<moving::Progress> = Arc::default();
+        self.pasting = Some(Pasting {
+            of: String::new(),
+            progress: progress.clone(),
+            moving_since: Some(Instant::now()),
+            back: true,
+        });
+        self.note_search(true);
+        let engine = self.engine.clone();
+        let (news, ctx) = (self.paste_news.0.clone(), self.ctx.clone());
+        let spawned = std::thread::Builder::new()
+            .name("paste".into())
+            .spawn(move || {
+                let outcome = moving::take_back(&made, &progress, &platform::put_back_from_trash);
+                // The index hears of both places again, and of what is
+                // back from the trash.
+                let mut changed: Vec<std::path::PathBuf> = Vec::new();
+                for (from, to) in &outcome.back {
+                    changed.extend([from.into(), to.into()]);
+                }
+                changed.extend(outcome.restored.iter().map(std::path::PathBuf::from));
+                if outcome.failed > 0 {
+                    // A copy that could not be deleted where it was is in
+                    // both places.
+                    for (was, is) in &made.moved {
+                        changed.extend([was.into(), is.into()]);
+                    }
+                }
+                engine.paths_changed(changed);
+                let report = taken_back_report(&outcome);
+                let _ = news.send(PasteNews::Done(report, outcome.left));
                 ctx.request_repaint();
             });
         if let Err(e) = spawned {
@@ -1476,6 +1583,8 @@ impl AnythingApp {
     }
 
     fn trash_items(&mut self, items: Vec<Item>) {
+        // The last thing done to files is no longer the move.
+        self.undo = None;
         self.note_search(true);
         let engine = self.engine.clone();
         self.launch_reporting(move || {
@@ -1615,8 +1724,16 @@ impl AnythingApp {
             query_marked,
             label_marked,
         );
+        // The key that takes things back is about the last move while that
+        // is offered: for whoever is among the results, and for whoever
+        // has typed nothing since. After that it is about what was typed.
+        let query = &self.query;
+        let typed_since = self.undo.as_ref().is_some_and(|undo| undo.query != *query);
+        let takes_back_move = self.offered_undo().is_some()
+            && undo_means_the_move(self.in_list, focused == Some(search_box), typed_since);
         let command_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         let mut open = false;
+        let mut take_back = false;
         let mut reveal = false;
         let mut copy = false;
         let mut copy_files = false;
@@ -1650,6 +1767,9 @@ impl AnythingApp {
             paste = keys.paste;
             paste_spent = keys.spent;
             copied_since = keys.copied_since;
+            if takes_back_move {
+                take_back = undo_key(&mut input.events);
+            }
             // All results, for whoever is among them; all of the text, for
             // whoever is at the text (the search box does that itself).
             if (self.in_list || focused != Some(search_box))
@@ -1778,6 +1898,9 @@ impl AnythingApp {
         }
         if cut_files {
             self.cut_files(ctx);
+        }
+        if take_back {
+            self.take_back();
         }
         if paste {
             self.paste();
@@ -2144,8 +2267,9 @@ impl AnythingApp {
                 (since.elapsed() >= MOVING_SHOWN_AFTER).then(|| pasting.progress.stand())
             });
             if let Some(stand) = moving {
+                let back = self.pasting.as_ref().is_some_and(|pasting| pasting.back);
                 ui.spinner();
-                ui.label(small(&moving_text(&stand), palette.dim))
+                ui.label(small(&moving_text(&stand, back), palette.dim))
                     .on_hover_text(
                         "Esc stops it: what has arrived stays there, and the rest is left \
                          where it is.",
@@ -2212,6 +2336,21 @@ impl AnythingApp {
                      where {are}.",
                     platform::CMD
                 ));
+            }
+            // The last move, while it can be taken back.
+            let mut take_back = false;
+            if self.pasting.is_none() {
+                if let Some(undo) = self.offered_undo() {
+                    let hint = undo_hint(&undo.made);
+                    ui.label(small("\u{B7}", palette.faint));
+                    take_back = ui
+                        .link(small("Undo move", ui.visuals().hyperlink_color))
+                        .on_hover_text(hint)
+                        .clicked();
+                }
+            }
+            if take_back {
+                self.take_back();
             }
 
             // Right: about the index.
@@ -2482,6 +2621,8 @@ impl AnythingApp {
             }
         }
         let selected = (self.results.selected(), self.results.selected_count());
+        let offered = self.offered_undo().is_some();
+        self.results.set_offers_undo(offered);
         let actions = self.results.ui(ui, palette);
         if selected != (self.results.selected(), self.results.selected_count()) {
             // A row was clicked.
@@ -2498,6 +2639,7 @@ impl AnythingApp {
                 RowAction::Rename => self.ask_about_renaming(),
                 RowAction::Cut => self.cut_files(&ctx),
                 RowAction::Paste(folder) => self.paste_into(folder),
+                RowAction::TakeBack => self.take_back(),
                 RowAction::CopyFiles => self.copy_files(),
                 RowAction::CopyPaths => self.copy_paths(&ctx),
                 RowAction::CopyNames => self.copy_names(&ctx),
@@ -3371,12 +3513,56 @@ fn is_what_was_cut(pasted: &str, cut: &str) -> bool {
     !cut.is_empty() && pasted.trim_end_matches(['\r', '\n', '\0']) == cut
 }
 
-/// What the status bar says of files that are being moved.
-fn moving_text(stand: &moving::Stand) -> String {
-    let mut text = String::from(if stand.copying {
-        "Moving to another drive"
-    } else {
-        "Moving"
+/// Whether the key that takes things back is about the last move, while
+/// one can be taken back, or about what was typed in the search box. It is
+/// about the move for whoever is among the results or anywhere but in the
+/// search box, and in the search box for as long as nothing was typed
+/// since the move: after that, the last thing done was the typing.
+fn undo_means_the_move(in_list: bool, at_search_box: bool, typed_since: bool) -> bool {
+    in_list || !at_search_box || !typed_since
+}
+
+/// Take the key that takes things back out of the events of a frame, and
+/// say whether it was among them. (With Shift it is the key that does
+/// again what was taken back in a text, and stays the text field's.)
+fn undo_key(events: &mut Vec<egui::Event>) -> bool {
+    let before = events.len();
+    events.retain(|event| {
+        !matches!(
+            event,
+            egui::Event::Key {
+                key: Key::Z,
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.command && !modifiers.shift && !modifiers.alt
+        )
+    });
+    events.len() != before
+}
+
+/// What the offer to take a move back says it would do.
+fn undo_hint(made: &moving::Made) -> String {
+    let what = match made.moved.as_slice() {
+        [(was, _)] => format!(
+            "Puts {} back where it was",
+            split_path(was).map_or(was.as_str(), |(_, name)| name)
+        ),
+        moved => format!("Puts {} back where they were", items_text(moved.len())),
+    };
+    format!(
+        "{what} ({}+Z). A move can be taken back for two minutes.",
+        platform::CMD
+    )
+}
+
+/// What the status bar says of files that are being moved, or moved back.
+fn moving_text(stand: &moving::Stand, back: bool) -> String {
+    let mut text = String::from(match (back, stand.copying) {
+        (false, true) => "Moving to another drive",
+        (false, false) => "Moving",
+        (true, true) => "Moving back from another drive",
+        (true, false) => "Moving back",
     });
     if stand.total > 1 {
         text.push_str(&format!(
@@ -3482,6 +3668,104 @@ fn moved_report(plan: &moving::Plan, outcome: &moving::Moved) -> Report {
         text.push_str(&format!(". {reason}"));
     }
     if wrong > 0 {
+        Err(text)
+    } else {
+        Ok(text)
+    }
+}
+
+/// What there is to say when a move was taken back. `Err` when not all of
+/// it is as it was before, for which the words stay longer and are red.
+fn taken_back_report(outcome: &moving::Back) -> Report {
+    let count = |number: usize| format_count(number as u64);
+    let back = outcome.back.len();
+    let left = outcome.stopped;
+    // Nothing is back, for one reason: that reason, in a sentence.
+    if back + left == 0 {
+        let reasons = [outcome.gone, outcome.taken, outcome.failed];
+        if reasons.iter().filter(|&&reason| reason > 0).count() == 1 {
+            let many = reasons.iter().sum::<usize>() > 1;
+            return Err(if outcome.gone > 0 {
+                if many {
+                    "They are no longer where they were moved to"
+                } else {
+                    "It is no longer where it was moved to"
+                }
+                .to_string()
+            } else if outcome.taken > 0 {
+                if many {
+                    "They stay where they are: where they were, their names are taken now"
+                } else {
+                    "It stays where it is: where it was, its name is taken now"
+                }
+                .to_string()
+            } else {
+                match (&outcome.reason, many) {
+                    (Some(reason), false) => reason.clone(),
+                    (Some(reason), true) => format!(
+                        "{} could not be moved back. {reason}",
+                        items_text(outcome.failed)
+                    ),
+                    (None, _) => "Nothing could be moved back".to_string(),
+                }
+            });
+        }
+    }
+    let mut text = match outcome.back.as_slice() {
+        [] => "Nothing was moved back".to_string(),
+        [(_, was)] => match split_path(was) {
+            Some((folder, name)) => {
+                format!("{name} is back in {}", crate::results::shorten_home(folder))
+            }
+            None => format!("{was} is back"),
+        },
+        _ => format!("{} are back where they were", items_text(back)),
+    };
+    // What became of the others, each in a few words.
+    let mut notes: Vec<String> = Vec::new();
+    if outcome.failed > 0 {
+        notes.push(format!("{} not", count(outcome.failed)));
+    }
+    if outcome.taken > 0 {
+        notes.push(format!(
+            "{} whose {} taken there now",
+            count(outcome.taken),
+            if outcome.taken == 1 {
+                "name is"
+            } else {
+                "names are"
+            }
+        ));
+    }
+    if outcome.gone > 0 {
+        notes.push(format!("{} no longer there", count(outcome.gone)));
+    }
+    if left > 0 {
+        notes.push(format!("stopped with {} to go", count(left)));
+    }
+    if !notes.is_empty() {
+        text.push_str(&format!(" ({})", notes.join(", ")));
+    }
+    // What had made room for them.
+    let replaced = outcome.restored.len() + outcome.put_away.len();
+    let it = |many: bool| if many { "they" } else { "it" };
+    if !outcome.restored.is_empty() && outcome.put_away.is_empty() {
+        text.push_str(&format!(". What {} replaced is back too", it(back > 1)));
+    } else if !outcome.put_away.is_empty() {
+        text.push_str(&format!(
+            ". What {} replaced is in {}{}",
+            it(back > 1),
+            platform::TRASH,
+            match outcome.restored.len() {
+                0 => String::new(),
+                restored => format!(" ({} of {} is back)", count(restored), count(replaced)),
+            }
+        ));
+    }
+    if let Some(reason) = &outcome.reason {
+        text.push_str(&format!(". {reason}"));
+    }
+    if outcome.failed + outcome.taken + outcome.gone > 0 || !outcome.put_away.is_empty() {
         Err(text)
     } else {
         Ok(text)
@@ -4188,19 +4472,214 @@ mod tests {
             name: name.to_string(),
         };
         assert_eq!(
-            moving_text(&stand(1, 1, false, "letter.txt")),
+            moving_text(&stand(1, 1, false, "letter.txt"), false),
             "Moving  \u{B7}  letter.txt"
         );
         assert_eq!(
-            moving_text(&stand(2, 1500, true, "IMG_0001.jpg")),
+            moving_text(&stand(2, 1500, true, "IMG_0001.jpg"), false),
             "Moving to another drive  2 of 1,500  \u{B7}  IMG_0001.jpg"
         );
         // A name of any length has its place.
         let long = "ä".repeat(80);
-        let text = moving_text(&stand(1, 1, true, &long));
+        let text = moving_text(&stand(1, 1, true, &long), false);
         assert!(text.ends_with('\u{2026}'), "{text}");
         assert_eq!(text.chars().filter(|&c| c == 'ä').count(), 36);
-        assert_eq!(moving_text(&stand(0, 0, false, "")), "Moving");
+        assert_eq!(moving_text(&stand(0, 0, false, ""), false), "Moving");
+        // And on their way back.
+        assert_eq!(
+            moving_text(&stand(2, 3, false, "letter.txt"), true),
+            "Moving back  2 of 3  \u{B7}  letter.txt"
+        );
+        assert_eq!(
+            moving_text(&stand(1, 1, true, "f.bin"), true),
+            "Moving back from another drive  \u{B7}  f.bin"
+        );
+    }
+
+    #[test]
+    fn the_key_that_takes_back_is_about_the_move_until_something_is_typed() {
+        // Among the results it is about the move, whatever was typed.
+        assert!(undo_means_the_move(true, true, false));
+        assert!(undo_means_the_move(true, true, true));
+        // So it is where the keyboard is nowhere, or in the preview.
+        assert!(undo_means_the_move(false, false, true));
+        // In the search box: for as long as nothing was typed since.
+        assert!(undo_means_the_move(false, true, false));
+        assert!(!undo_means_the_move(false, true, true));
+
+        let key = |key: Key, modifiers: Modifiers, pressed: bool| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let pressed = |events: &[egui::Event]| {
+            let mut events = events.to_vec();
+            let pressed = undo_key(&mut events);
+            (pressed, events)
+        };
+        let z = key(Key::Z, Modifiers::COMMAND, true);
+        let typed = egui::Event::Text("z".to_string());
+        assert_eq!(
+            pressed(&[typed.clone(), z.clone()]),
+            (true, vec![typed.clone()])
+        );
+        // Not the key alone, not as it is let go of, not another key; and
+        // with Shift it does again what was taken back in a text.
+        let others = [
+            typed,
+            key(Key::Z, Modifiers::NONE, true),
+            key(Key::Z, Modifiers::COMMAND, false),
+            key(Key::Y, Modifiers::COMMAND, true),
+            key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT, true),
+            key(Key::Z, Modifiers::COMMAND | Modifiers::ALT, true),
+        ];
+        assert_eq!(pressed(&others), (false, others.to_vec()));
+    }
+
+    #[test]
+    fn what_became_of_a_move_that_was_taken_back_is_said_in_a_line() {
+        use anything_core::table::join_path;
+        use moving::{Back, Made};
+        let (desk, archive) = if cfg!(windows) {
+            (r"D:\desk", r"D:\archive")
+        } else {
+            ("/mnt/desk", "/mnt/archive")
+        };
+        let pairs = |names: &[&str]| -> Vec<(String, String)> {
+            names
+                .iter()
+                .map(|name| (join_path(archive, name), join_path(desk, name)))
+                .collect()
+        };
+        let back = |names: &[&str]| Back {
+            back: pairs(names),
+            ..Back::default()
+        };
+        let replaced = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| join_path(archive, name)).collect()
+        };
+
+        // All of it is back.
+        assert_eq!(
+            taken_back_report(&back(&["a.txt"])),
+            Ok(format!("a.txt is back in {desk}"))
+        );
+        assert_eq!(
+            taken_back_report(&back(&["a.txt", "b", "c"])),
+            Ok("3 items are back where they were".to_string())
+        );
+        // With what had made room for it; or without, which is said in
+        // red, for it is where nobody looks.
+        let both = Back {
+            restored: replaced(&["a.txt"]),
+            ..back(&["a.txt"])
+        };
+        assert_eq!(
+            taken_back_report(&both),
+            Ok(format!(
+                "a.txt is back in {desk}. What it replaced is back too"
+            ))
+        );
+        let not_found = Back {
+            put_away: replaced(&["a.txt"]),
+            ..back(&["a.txt"])
+        };
+        assert_eq!(
+            taken_back_report(&not_found),
+            Err(format!(
+                "a.txt is back in {desk}. What it replaced is in {}",
+                platform::TRASH
+            ))
+        );
+        let some_found = Back {
+            restored: replaced(&["a.txt"]),
+            put_away: replaced(&["b", "c"]),
+            ..back(&["a.txt", "b", "c"])
+        };
+        assert_eq!(
+            taken_back_report(&some_found),
+            Err(format!(
+                "3 items are back where they were. What they replaced is in {} (1 of 3 is back)",
+                platform::TRASH
+            ))
+        );
+
+        // Nothing is back, for one reason.
+        let nothing = |gone, taken, failed, reason: Option<&str>| Back {
+            gone,
+            taken,
+            failed,
+            reason: reason.map(str::to_string),
+            ..Back::default()
+        };
+        assert_eq!(
+            taken_back_report(&nothing(1, 0, 0, None)),
+            Err("It is no longer where it was moved to".to_string())
+        );
+        assert_eq!(
+            taken_back_report(&nothing(3, 0, 0, None)),
+            Err("They are no longer where they were moved to".to_string())
+        );
+        assert_eq!(
+            taken_back_report(&nothing(0, 1, 0, None)),
+            Err("It stays where it is: where it was, its name is taken now".to_string())
+        );
+        assert_eq!(
+            taken_back_report(&nothing(0, 2, 0, None)),
+            Err("They stay where they are: where they were, their names are taken now".to_string())
+        );
+        assert_eq!(
+            taken_back_report(&nothing(0, 0, 1, Some("Cannot move a.txt: no"))),
+            Err("Cannot move a.txt: no".to_string())
+        );
+        assert_eq!(
+            taken_back_report(&nothing(0, 0, 2, Some("Cannot move a.txt: no"))),
+            Err("2 items could not be moved back. Cannot move a.txt: no".to_string())
+        );
+
+        // Some of each.
+        let mixed = Back {
+            back: pairs(&["b", "c"]),
+            stopped: 3,
+            ..nothing(1, 1, 1, Some("Cannot move a.txt: no"))
+        };
+        assert_eq!(
+            taken_back_report(&mixed),
+            Err(
+                "2 items are back where they were (1 not, 1 whose name is taken there now, \
+                 1 no longer there, stopped with 3 to go). Cannot move a.txt: no"
+                    .to_string()
+            )
+        );
+        // Stopped before the first: nothing went wrong.
+        let stopped = Back {
+            stopped: 2,
+            ..Back::default()
+        };
+        assert_eq!(
+            taken_back_report(&stopped),
+            Ok("Nothing was moved back (stopped with 2 to go)".to_string())
+        );
+
+        // What the offer says before it is taken.
+        let made = |names: &[&str]| Made {
+            moved: pairs(names)
+                .into_iter()
+                .map(|(is, was)| (was, is))
+                .collect(),
+            replaced: Vec::new(),
+        };
+        assert_eq!(
+            undo_hint(&made(&["a.txt"])),
+            format!(
+                "Puts a.txt back where it was ({}+Z). A move can be taken back for two minutes.",
+                platform::CMD
+            )
+        );
+        assert!(undo_hint(&made(&["a.txt", "b"])).starts_with("Puts 2 items back where they were"));
+        assert_eq!(TAKEN_BACK_WITHIN, Duration::from_secs(120));
     }
 
     #[test]
