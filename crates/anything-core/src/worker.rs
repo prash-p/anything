@@ -561,8 +561,12 @@ impl Extractor {
         languages: &[String],
     ) -> Result<RecognizedPage, ExtractError> {
         match &mut self.worker {
-            Some(worker) => worker.recognize(path, page, recognizer, languages, PAGE_TIMEOUT),
-            None => recognize_guarded(recognizer, path, page, languages),
+            // A recogniser that the program brought along lives in this
+            // process, and reads here.
+            Some(worker) if !recognizer.is_hosted() => {
+                worker.recognize(path, page, recognizer, languages, PAGE_TIMEOUT)
+            }
+            _ => recognize_guarded(recognizer, path, page, languages),
         }
     }
 }

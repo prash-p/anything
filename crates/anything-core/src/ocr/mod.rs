@@ -4,8 +4,10 @@
 //! Anything does not bring a recogniser of its own. On Windows and on
 //! macOS it uses the one that is part of the system; elsewhere, and where
 //! the system's is of no use, it runs [Tesseract] when that is installed.
-//! Without either, scans and pictures are simply found by their names, as
-//! before.
+//! A program that is built around the engine can bring one along
+//! ([`HostRecognizer`]): the Android app does, where the recogniser is
+//! reached through the Java virtual machine. Without any, scans and
+//! pictures are simply found by their names, as before.
 //!
 //! A page is turned into a grey picture ([`picture`]), read by the
 //! recogniser, and comes back as lines of [`Word`]s that know where they
@@ -167,6 +169,61 @@ pub(crate) fn page_from_raw(lines: Vec<Vec<RawWord>>, width: u32, height: u32) -
     page
 }
 
+/// The picture a [`HostRecognizer`] is given: grey, one byte per pixel,
+/// rows from the top.
+#[derive(Clone, Copy, Debug)]
+pub struct GrayPicture<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: &'a [u8],
+}
+
+/// A word as a [`HostRecognizer`] found it, measured in pixels of the
+/// picture it was given.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoundWord {
+    pub text: String,
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// A recogniser that the program around the engine brings along, where
+/// neither the system's nor Tesseract can be reached from here.
+///
+/// It is called on the engine's reading threads, several at a time if the
+/// configuration asks for that, and always in this process: there is no
+/// handing it to a worker.
+pub trait HostRecognizer: Send + Sync {
+    /// The words of a picture, line by line, read in `languages` (which
+    /// are of those the recogniser was said to have). An error is a page
+    /// that could not be read; the next one is tried all the same.
+    fn recognize(
+        &self,
+        picture: GrayPicture<'_>,
+        languages: &[String],
+    ) -> Result<Vec<Vec<FoundWord>>, String>;
+}
+
+/// A [`HostRecognizer`] as a backend: two are the same when they are one.
+#[derive(Clone)]
+struct Hosted(std::sync::Arc<dyn HostRecognizer>);
+
+impl std::fmt::Debug for Hosted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hosted")
+    }
+}
+
+impl PartialEq for Hosted {
+    fn eq(&self, other: &Hosted) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Hosted {}
+
 /// What reads the text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Backend {
@@ -180,6 +237,8 @@ enum Backend {
     Windows,
     /// The Vision framework.
     MacOs,
+    /// What the program around the engine brought along.
+    Host(Hosted),
 }
 
 /// A recogniser found on this computer.
@@ -337,6 +396,27 @@ impl Recognizer {
         }
     }
 
+    /// A recogniser that the program around the engine brings along.
+    /// `name` is for people ("ML Kit"); `available` are the languages it
+    /// reads, as it names them, the one it reads when none is asked for
+    /// first.
+    pub fn hosted(
+        name: &str,
+        available: Vec<String>,
+        recognizer: std::sync::Arc<dyn HostRecognizer>,
+    ) -> Recognizer {
+        Recognizer {
+            backend: Backend::Host(Hosted(recognizer)),
+            name: name.to_string(),
+            available,
+        }
+    }
+
+    /// It reads in this process only (see [`HostRecognizer`]).
+    pub fn is_hosted(&self) -> bool {
+        matches!(self.backend, Backend::Host(_))
+    }
+
     #[cfg(windows)]
     pub(crate) fn windows(available: Vec<String>) -> Recognizer {
         Recognizer {
@@ -378,7 +458,9 @@ impl Recognizer {
                     .into_iter()
                     .collect()
             }
-            Backend::MacOs => choose_tags(&self.available, wanted, &system_languages()),
+            Backend::MacOs | Backend::Host(_) => {
+                choose_tags(&self.available, wanted, &system_languages())
+            }
         }
     }
 
@@ -387,7 +469,9 @@ impl Recognizer {
     pub fn resolve(&self, want: &str) -> Option<String> {
         match &self.backend {
             Backend::Tesseract { .. } => tesseract::tesseract_code(&self.available, want),
-            Backend::Windows | Backend::MacOs => best_tag_match(&self.available, want),
+            Backend::Windows | Backend::MacOs | Backend::Host(_) => {
+                best_tag_match(&self.available, want)
+            }
         }
     }
 
@@ -396,7 +480,7 @@ impl Recognizer {
         match &self.backend {
             Backend::Tesseract { .. } => tesseract::MAX_LANGUAGES,
             Backend::Windows => 1,
-            Backend::MacOs => MAX_TAGS,
+            Backend::MacOs | Backend::Host(_) => MAX_TAGS,
         }
     }
 
@@ -449,6 +533,9 @@ impl Recognizer {
             ),
             Backend::Windows => ("windows", String::new(), false),
             Backend::MacOs => ("macos", String::new(), false),
+            // Nothing a worker could make a recogniser of: see
+            // `from_spec`, and `Extractor::recognize`, which never asks.
+            Backend::Host(_) => ("host", String::new(), false),
         };
         format!(
             "{kind}\t{exe}\t{}\t{}\t{}",
@@ -525,6 +612,32 @@ impl Recognizer {
             Backend::MacOs => Err(ExtractError::Parse(
                 "the macOS recogniser is not available here".into(),
             )),
+            Backend::Host(host) => {
+                let given = GrayPicture {
+                    width: picture.width,
+                    height: picture.height,
+                    pixels: &picture.pixels,
+                };
+                let lines = host
+                    .0
+                    .recognize(given, languages)
+                    .map_err(ExtractError::Parse)?;
+                let lines = lines
+                    .into_iter()
+                    .map(|line| {
+                        line.into_iter()
+                            .map(|word| RawWord {
+                                text: word.text,
+                                left: word.left,
+                                top: word.top,
+                                width: word.width,
+                                height: word.height,
+                            })
+                            .collect()
+                    })
+                    .collect();
+                Ok(page_from_raw(lines, picture.width, picture.height))
+            }
         }
     }
 }
@@ -730,6 +843,73 @@ mod tests {
             recognizer.id(&list(&["en-US", "de-DE"])),
             "macos/en-US+de-DE"
         );
+    }
+
+    #[test]
+    fn a_recogniser_that_was_brought_along_is_asked_in_this_process() {
+        struct Reads;
+        impl HostRecognizer for Reads {
+            fn recognize(
+                &self,
+                picture: GrayPicture<'_>,
+                languages: &[String],
+            ) -> Result<Vec<Vec<FoundWord>>, String> {
+                assert_eq!(
+                    picture.pixels.len(),
+                    (picture.width * picture.height) as usize
+                );
+                if picture.pixels.iter().all(|&grey| grey == 0) {
+                    return Err("too dark to read".into());
+                }
+                let word = |text: &str, left: f32| FoundWord {
+                    text: text.into(),
+                    left,
+                    top: picture.height as f32 / 2.0,
+                    width: picture.width as f32 / 4.0,
+                    height: 10.0,
+                };
+                Ok(vec![
+                    vec![word(" quokka ", 0.0), word(&languages.join("+"), 50.0)],
+                    vec![word("  ", 0.0)],
+                ])
+            }
+        }
+        let recognizer =
+            Recognizer::hosted("Stand-in", vec!["Latin".into()], std::sync::Arc::new(Reads));
+        assert!(recognizer.is_hosted());
+        // It reads what it has, whatever is wanted and whoever is asking.
+        let languages = recognizer.languages(&["de".to_string()]);
+        assert_eq!(languages, ["Latin"]);
+        assert_eq!(recognizer.id(&languages), "stand-in/Latin");
+        assert_eq!(recognizer.describe(&languages), "Stand-in (Latin)");
+        // One is the same as itself and no other.
+        assert_eq!(recognizer, recognizer.clone());
+        assert_ne!(
+            recognizer,
+            Recognizer::hosted("Stand-in", vec!["Latin".into()], std::sync::Arc::new(Reads))
+        );
+        // No worker can be handed it.
+        assert!(Recognizer::from_spec(&recognizer.to_spec()).is_none());
+
+        let picture = picture::Gray {
+            width: 200,
+            height: 100,
+            pixels: vec![255; 200 * 100],
+        };
+        let page = recognizer.recognize(&picture, &languages).unwrap();
+        assert_eq!(page.text(), "quokka Latin");
+        // Where the words are, in parts of the page.
+        assert_eq!(page.lines[0][0].rect, [0, 5000, 2500, 1000]);
+
+        let dark = picture::Gray {
+            width: 200,
+            height: 100,
+            pixels: vec![0; 200 * 100],
+        };
+        assert!(matches!(
+            recognizer.recognize(&dark, &languages),
+            Err(ExtractError::Parse(reason)) if reason == "too dark to read"
+        ));
     }
 
     #[test]
