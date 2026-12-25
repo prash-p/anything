@@ -568,7 +568,7 @@ pub fn move_to_trash(paths: &[String]) -> Trashed {
 /// them: a folder takes what is in it along, so that is not to be moved a
 /// second time. (By the folders above each path, and not each against
 /// each: there may be very many.)
-fn outermost(paths: &[String]) -> Vec<&String> {
+pub(crate) fn outermost(paths: &[String]) -> Vec<&String> {
     let all: HashSet<&Path> = paths.iter().map(Path::new).collect();
     let mut seen: HashSet<&Path> = HashSet::new();
     let mut left = Vec::new();

@@ -1,5 +1,23 @@
 # What changed
 
+## Unreleased
+
+- **Files and folders can be cut and pasted, to move them**
+  ([#42](https://github.com/prash-p/anything/issues/42)). **Cut**
+  (`Ctrl+X`, or in the menu of a result) marks the selected files and
+  folders, which turn pale; **Paste into this folder** (`Ctrl+V`) moves
+  them into the selected folder, the folder of the selected file or the
+  folder that is searched in.
+  - A name that the folder has already is asked about: **Skip**, **Keep
+    both** (the newcomer gets a number, `letter (2).txt`) or **Replace**
+    (what was there goes to the trash, never away for good). Nothing is
+    ever written over.
+  - To another drive the files are copied and then removed where they
+    were; the status bar shows how far the move is, and `Esc` stops it.
+  - `Esc` takes the cut back, as does copying something else. What was
+    cut is forgotten when the window is put away or Anything quits.
+  - The index knows the new places at once.
+
 ## 0.12.0
 
 - **A portable AnyLinux AppImage is now included alongside the regular

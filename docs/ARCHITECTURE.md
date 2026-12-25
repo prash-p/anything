@@ -831,6 +831,26 @@ The window is an immediate-mode egui application.
   `subclasses`, and the programs for a kind from `mimeapps.list` and
   `mimeinfo.cache`, in the order the specification gives them. On macOS
   the system is asked; Windows only has a dialog to show.
+- `moving.rs` — files that are cut and pasted into another folder. It
+  knows nothing of the window: `plan` looks at what would happen (what
+  is in the folder already, what is gone, a folder into itself, names
+  that are taken) and `carry_out` does it, with the answer to the one
+  question a taken name asks. Nothing is written over: a file that
+  replaces another arrives under a free name, the other goes to the
+  trash, and only then does the newcomer take the name; if the trash
+  refuses, both are kept. A move is a renaming; where the folder is on
+  another drive the renaming says so, and the files are copied — times,
+  rights and links as they were — and removed where they were once the
+  copy is whole, and a copy that fails or is stopped is taken away
+  again. Both run on a thread of their own and tell the window through a
+  channel; afterwards `Engine::paths_changed` is told of both places.
+
+  What is cut is a list in `app.rs` and, as text, on the clipboard. The
+  toolkit hands over what `Ctrl+V` pastes only as text, and says nothing
+  at all when the clipboard holds none, so the key means "move the
+  files" exactly when the text that arrives is the text that was put
+  there: whatever was copied since, here or elsewhere, has taken the cut
+  back by then (`clipboard_keys`).
 - `fileclip.rs` — files on the clipboard of a Linux desktop, where the
   program that copied hands out the contents itself: a thread that owns
   the X11 selection (or, where Wayland lets a program without the
@@ -1171,6 +1191,12 @@ takes notes.
   where `ANYTHING_TEST_DESKTOP` is set, as it is in CI. (A Linux build
   machine has no desktop, hence no clipboard: there the clipboard test
   says so and passes. With a display — `Xvfb` will do — it runs.)
+- Moving what was cut is tested with real files in a folder of the
+  test's own (`moving.rs`): every answer to a taken name, the order in
+  which a file is replaced, a copy that breaks off half-way. The way to
+  another drive is tested twice: by calling the copying itself, and, on
+  Linux where `/dev/shm` is another file system than the one for
+  temporary files, by really moving there and back.
 - The keys of the list of searches are tested by running the toolkit
   without a window and handing it key presses (`recall.rs`).
 - Dragging out is tested by dragging: the scripts in `scripts/drag` start
