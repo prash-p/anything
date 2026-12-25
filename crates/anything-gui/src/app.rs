@@ -3995,20 +3995,30 @@ mod tests {
 
     #[test]
     fn pasting_goes_to_the_folder_that_is_searched_in() {
+        // A whole path, as this system writes one.
+        let at = |inside: &str| {
+            if cfg!(windows) {
+                format!(r"C:\{}", inside.replace('/', r"\"))
+            } else {
+                format!("/{inside}")
+            }
+        };
+        let (video, music) = (at("mnt/video"), at("mnt/music"));
         // As "Search in this folder" writes it, alone or with more.
         assert_eq!(
-            searched_folder("in:/mnt/video ").as_deref(),
-            Some("/mnt/video")
+            searched_folder(&format!("in:{video} ")).as_deref(),
+            Some(video.as_str())
         );
         assert_eq!(
-            searched_folder("in:/mnt/video holiday ext:mp4").as_deref(),
-            Some("/mnt/video")
+            searched_folder(&format!("in:{video} holiday ext:mp4")).as_deref(),
+            Some(video.as_str())
         );
-        for folder in ["/home/me/My Documents", "/home/me/a;b", "/home/me/-drafts"] {
-            let search = search_in(folder).unwrap() + "report";
+        for folder in ["home/me/My Documents", "home/me/a;b", "home/me/-drafts"] {
+            let folder = at(folder);
+            let search = search_in(&folder).unwrap() + "report";
             assert_eq!(
                 searched_folder(&search).as_deref(),
-                Some(folder),
+                Some(folder.as_str()),
                 "{search}"
             );
         }
@@ -4025,20 +4035,23 @@ mod tests {
         // No one folder: none, a name, the end of a path, several, all
         // but one, one or else something, and not in one.
         for search in [
-            "",
-            "holiday",
-            "in:video",
-            "in:projects/atlas",
-            "in:/mnt/video;/mnt/music",
-            "in:/mnt/video;!/mnt/video/tmp",
-            "in:/mnt/video in:/mnt/music",
-            "in:/mnt/video | holiday",
-            "-in:/mnt/video",
-            "in:!/mnt/video",
-            "folder:/mnt/video",
+            String::new(),
+            "holiday".to_string(),
+            "in:video".to_string(),
+            "in:projects/atlas".to_string(),
+            format!("in:{video};{music}"),
+            format!("in:{video};!{}", at("mnt/video/tmp")),
+            format!("in:{video} in:{music}"),
+            format!("in:{video} | holiday"),
+            format!("-in:{video}"),
+            format!("in:!{video}"),
+            format!("folder:{video}"),
         ] {
-            assert_eq!(searched_folder(search), None, "{search}");
+            assert_eq!(searched_folder(&search), None, "{search}");
         }
+        // A path without its drive is not a whole one where drives are.
+        #[cfg(windows)]
+        assert_eq!(searched_folder(r"in:\mnt\video"), None);
     }
 
     #[test]
