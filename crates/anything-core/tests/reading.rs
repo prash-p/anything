@@ -594,6 +594,68 @@ fn an_index_from_before_reads_its_pdfs_again() {
     assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "2");
 }
 
+/// A recogniser that the program around the engine brought along (as the
+/// Android app does) reads in this process, with no program to start: so
+/// this runs everywhere.
+#[test]
+fn a_recogniser_that_was_brought_along_reads_scans_and_pictures() {
+    use anything_core::ocr::{FoundWord, GrayPicture, HostRecognizer};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// Reads "platypus" on every page, and counts the pages.
+    struct Reads(AtomicUsize);
+    impl HostRecognizer for Reads {
+        fn recognize(
+            &self,
+            picture: GrayPicture<'_>,
+            _languages: &[String],
+        ) -> Result<Vec<Vec<FoundWord>>, String> {
+            assert_eq!(
+                picture.pixels.len(),
+                (picture.width * picture.height) as usize
+            );
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![vec![FoundWord {
+                text: "platypus".into(),
+                left: 10.0,
+                top: 10.0,
+                width: 80.0,
+                height: 20.0,
+            }]])
+        }
+    }
+
+    let env = env();
+    let reads = Arc::new(Reads(AtomicUsize::new(0)));
+    let recognizer = Recognizer::hosted("Stand-in", vec!["Latin".into()], reads.clone());
+    put(&env, "scan.pdf", 3);
+    put(&env, "mixed.pdf", 2);
+    blank_picture(&env, "whiteboard.bmp", 400, 1);
+    let engine = open(&env, Recognition::With(recognizer));
+    engine.add_root(&root_of(&env)).unwrap();
+    assert!(engine.wait_idle(WAIT));
+
+    // Two scanned pages, the scanned page of the mixed document, and the
+    // picture.
+    assert_eq!(reads.0.load(Ordering::Relaxed), 4);
+    assert_eq!(
+        found(&engine, "platypus"),
+        ["mixed.pdf", "scan.pdf", "whiteboard.bmp"]
+    );
+    // What the mixed document has as text is still there.
+    assert_eq!(found(&engine, "albatross"), ["mixed.pdf"]);
+    let status = engine.status();
+    assert_eq!(status.ocr.reader.as_deref(), Some("Stand-in (Latin)"));
+    assert_eq!(status.ocr.waiting, 0);
+    assert_eq!(status.ocr.pages_read, 4);
+    assert!(
+        status.recent_errors.is_empty(),
+        "{:?}",
+        status.recent_errors
+    );
+}
+
 /// With the recogniser this computer has.
 #[test]
 fn a_real_recogniser_reads_the_fixtures() {
