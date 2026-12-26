@@ -133,7 +133,8 @@ choose() {
     press down
     press all
 }
-cut() {
+# (Not called "cut": that is a program, which other parts of the tests use.)
+cut_them() {
     choose
     press cut
     sleep 1
@@ -162,7 +163,7 @@ addresses() {
 on_the_clipboard() {
     say "$half: what is on the clipboard when files are cut"
     again || return
-    cut
+    cut_them
     picture 1-cut
     clip_forms | sed 's/^/   /'
     check "the files, as files that were cut (for GNOME's file managers and their relatives)" said_cut
@@ -177,7 +178,7 @@ on_the_clipboard() {
 with_manager() {
     say "$half: cut here, pasted in $1"
     again || return
-    cut
+    cut_them
     check "the clipboard says that they were cut" said_cut
     paste_in_manager "$1" "$elsewhere" "2-$1" || return
     where
@@ -194,7 +195,7 @@ with_manager() {
 called_off() {
     say "$half: cut and called off with Escape, then pasted in $1"
     again || return
-    cut
+    cut_them
     check "the clipboard says that they were cut" said_cut
     press escape
     sleep 1
@@ -210,7 +211,7 @@ called_off() {
 pasted_here() {
     say "$half: cut and pasted in the window, taken back, then pasted in $1"
     again || return
-    cut
+    cut_them
     paste_on_shelf
     check "the files are in the folder they were pasted into" within 10 moved_to "$shelf"
     picture 5-pasted-here
@@ -240,7 +241,7 @@ copied() {
 something_else() {
     say "$half: cut, then something else is copied in another program"
     again || return
-    cut
+    cut_them
     copy_elsewhere "something else"
     sleep 1.5
     to_window
@@ -256,7 +257,7 @@ something_else() {
 put_away() {
     say "$half: cut, then the window is put away"
     again || return
-    cut
+    cut_them
     check "the clipboard says that they were cut" said_cut
     close_window
     sleep 1.5
@@ -465,7 +466,7 @@ EOF
             press find
             write cutme
             sleep 1.5
-            cut
+            cut_them
             paste_on_shelf
             check "round $round: the files are in the folder they were pasted into" within 10 moved_to "$shelf"
             press undo

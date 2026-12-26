@@ -54,15 +54,16 @@ has_files() { [ "$("$clip" files | sort)" = "$(paths)" ]; }
 has_paths() { [ "$("$clip" text | sort)" = "$(paths)" ]; }
 no_files() { [ -z "$("$clip" files)" ]; }
 in_front() { [ "$(front)" = "$1" ]; }
+running() { pgrep -f "$bin --data-dir $data" > /dev/null; }
 
 # again: three files where they are cut, two empty folders, an index of
 # them, and the window with the three files listed. (The program is started
 # anew each time: the Finder moves files behind its back, and what it knows
 # of them afterwards is not what is tested here.)
 again() {
-    if pgrep -f "$bin --data-dir $data" > /dev/null; then
+    if running; then
         "$bin" --data-dir "$data" --quit
-        not_running() { ! pgrep -f "$bin --data-dir $data" > /dev/null; }
+        not_running() { ! running; }
         within 10 not_running || pkill -9 -f "$bin --data-dir $data"
     fi
     rm -rf "$files" "$data"
@@ -99,7 +100,8 @@ choose() {
     keys 'keystroke "a" using command down'
     sleep 0.5
 }
-cut() {
+# (Not called "cut": that is a program, which other parts of the tests use.)
+cut_them() {
     choose
     keys 'keystroke "x" using command down'
     sleep 1
@@ -144,7 +146,9 @@ if ! "$hand" allowed; then
     warn "the pointer cannot be moved on this machine, so cutting and pasting were not tried"
     exit 0
 fi
-if ! keys 'key code 63' > /dev/null 2>&1; then
+# (Asked with a key that does nothing where nothing is chosen: the arrow
+# to the right.)
+if ! keys 'key code 124' > /dev/null 2>&1; then
     warn "keys cannot be pressed on this machine, so cutting and pasting were not tried"
     exit 0
 fi
@@ -154,7 +158,7 @@ unasked
 
 say "What is on the clipboard when files are cut"
 if again; then
-    cut
+    cut_them
     shot clipboard-1-cut
     "$clip" kinds | sed 's/^/   /'
     check "the files, as the Finder reads them" has_files
@@ -163,7 +167,7 @@ fi
 
 say "Cut here, moved by the Finder (Option+Command+V)"
 if again; then
-    cut
+    cut_them
     check "the files are on the clipboard" has_files
     if in_finder "$elsewhere" "$moving" clipboard-2-finder-moved; then
         within 15 moved_to "$elsewhere"
@@ -180,7 +184,7 @@ fi
 
 say "Cut here, pasted by the Finder with Command+V alone"
 if again; then
-    cut
+    cut_them
     if in_finder "$elsewhere" "$copying" clipboard-4-finder-copied; then
         within 15 copied_to "$elsewhere"
         where
@@ -192,7 +196,7 @@ fi
 
 say "Cut and called off with Escape, then pasted in the Finder"
 if again; then
-    cut
+    cut_them
     check "the files are on the clipboard" has_files
     keys 'key code 53'
     sleep 1
@@ -210,7 +214,7 @@ fi
 
 say "Cut and pasted in the window, taken back, then pasted in the Finder"
 if again; then
-    cut
+    cut_them
     paste_on_shelf
     within 10 moved_to "$shelf"
     where
@@ -243,7 +247,7 @@ fi
 
 say "Cut, then something else is copied in another program"
 if again; then
-    cut
+    cut_them
     check "another program copies a text" "$clip" set "something else"
     sleep 2
     to_window
@@ -258,20 +262,20 @@ fi
 
 say "Cut, then the window is put away"
 if again; then
-    cut
+    cut_them
     check "the files are on the clipboard" has_files
     "$bin" --data-dir "$data" --toggle
     check "the window goes away" "$look" wait-hidden anything 10
-    check "the program keeps running" pgrep -f "$bin --data-dir $data" > /dev/null
+    check "the program keeps running" running
     check "the clipboard holds no files" within 5 no_files
 fi
 
 say "Cut, then the program ends"
 if again; then
-    cut
+    cut_them
     check "the files are on the clipboard" has_files
     "$bin" --data-dir "$data" --quit
-    ended() { ! pgrep -f "$bin --data-dir $data" > /dev/null; }
+    ended() { ! running; }
     check "the program has ended" within 10 ended
     # On a Mac what is on the clipboard outlives the program that put it
     # there.
