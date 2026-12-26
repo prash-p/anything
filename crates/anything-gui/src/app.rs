@@ -16,6 +16,7 @@ use eframe::egui::{self, Align, Align2, FontId, Key, Layout, Modifiers, RichText
 use serde::{Deserialize, Serialize};
 
 use crate::complete;
+use crate::cutclip;
 use crate::desktop::{Activation, Command, Desktop};
 use crate::dragout::{DragOut, Ended, Feedback};
 use crate::help::Help;
@@ -247,6 +248,9 @@ enum PasteNews {
     /// can be taken back. (Of a move that was being taken back: what is
     /// left to take back.)
     Done(Report, Option<moving::Made>),
+    /// What was cut, by the text of its cut, is no longer where it was cut:
+    /// pasted somewhere by a file manager.
+    Gone(String),
 }
 
 /// A paste that is under way: what was cut is being looked at, asked
@@ -283,6 +287,10 @@ const USES_AT_ONCE: usize = 20;
 /// A move that is over sooner than this is not announced in the status
 /// bar: within one drive, files are moved in no time.
 const MOVING_SHOWN_AFTER: Duration = Duration::from_millis(400);
+/// Of what was cut, so many files are looked at to see whether a file
+/// manager has moved them away, and so often.
+const CUT_LOOKED_AT: usize = 16;
+const CUT_LOOKED_AT_EVERY: Duration = Duration::from_secs(1);
 /// For so long after a move it can be taken back. Long enough to see that
 /// it was a mistake; not so long that the key would take back what nobody
 /// remembers having done.
@@ -349,13 +357,21 @@ pub struct AnythingApp {
     /// The file that is being renamed, while its new name is asked for.
     renaming: Option<Renaming>,
     /// What was cut: it waits to be pasted into a folder, and is moved
-    /// there then. It is kept in the window alone, and for as long as the
-    /// window is up and nothing else was copied.
+    /// there then. It is cut for as long as the window is up and nothing
+    /// else was copied.
     cut: Vec<Item>,
     /// The text that cutting put on the clipboard, the paths of what was
     /// cut. A paste that brings this text is about the files; one that
     /// brings another says that something else was copied since.
     cut_text: String,
+    /// The files that cutting put on the clipboard of the system, for the
+    /// file manager to paste, while they are there (`cutclip`). `None`
+    /// where only the text could be put there.
+    cut_held: Option<cutclip::Held>,
+    /// When it was last asked whether what was cut is still where it was
+    /// cut, and whether that is still being found out.
+    cut_looked_at: Instant,
+    cut_looking: Arc<AtomicBool>,
     /// The same of a cut that is over, moved or taken back: its paths may
     /// be on the clipboard for a while yet, and are no text that anybody
     /// wants pasted into the search box.
@@ -489,6 +505,9 @@ impl AnythingApp {
             renaming: None,
             cut: Vec::new(),
             cut_text: String::new(),
+            cut_held: None,
+            cut_looked_at: Instant::now(),
+            cut_looking: Arc::default(),
             spent_text: String::new(),
             pasting: None,
             paste_news: mpsc::channel(),
@@ -904,6 +923,15 @@ impl AnythingApp {
         while let Ok(news) = self.paste_news.1.try_recv() {
             match news {
                 PasteNews::Planned(plan) => self.planned(plan),
+                // What was cut is gone from where it was: pasted somewhere
+                // by a file manager. (If it is still that cut, and it is
+                // not being pasted here this moment.)
+                PasteNews::Gone(of) => {
+                    if !of.is_empty() && of == self.cut_text && self.pasting.is_none() {
+                        self.forget_cut();
+                        self.spent_text.clear();
+                    }
+                }
                 PasteNews::Done(report, made) => {
                     let back = self.pasting.take().is_some_and(|pasting| pasting.back);
                     let error = report.is_err();
@@ -927,6 +955,7 @@ impl AnythingApp {
                 }
             }
         }
+        self.look_at_cut();
         if let Some(hint) = self.search.take_hint() {
             self.hint = Some(hint);
         }
@@ -1242,27 +1271,33 @@ impl AnythingApp {
         });
     }
 
-    /// Mark what is selected to be moved: to the folder it is pasted into.
-    /// Until then nothing happens to the files.
-    fn cut_files(&mut self, _ctx: &egui::Context) {
+    /// Mark what is selected to be moved: to the folder it is pasted into
+    /// here, or by the file manager of the system, where it is pasted
+    /// there. Until then nothing happens to the files.
+    fn cut_files(&mut self, ctx: &egui::Context) {
         let items = self.targets();
         if items.is_empty() {
             return;
         }
         self.note_search(true);
-        // The clipboard gets their paths. That is what cutting does to a
-        // clipboard, and it is how the key for pasting is heard at all: it
-        // arrives as the text that is pasted, and with nothing on the
-        // clipboard nothing arrives. (See `handle_keys`.)
+        // The clipboard gets the files, as files that were cut, and their
+        // paths as text. The text is also how the key for pasting is
+        // heard at all: it arrives as the text that is pasted, and with
+        // nothing on the clipboard nothing arrives. (See `handle_keys`.)
         let paths: Vec<&str> = items.iter().map(|item| item.path.as_str()).collect();
-        self.cut_text = paths.join("\n");
+        self.cut_text = cutclip::text(&paths);
         self.spent_text.clear();
-        #[cfg(all(unix, not(target_os = "macos")))]
-        if let Err(e) = crate::fileclip::offer(&paths, true) {
-            log::warn!("cannot put the cut files on the clipboard: {e}");
-        }
-        #[cfg(not(all(unix, not(target_os = "macos"))))]
-        ctx.copy_text(self.cut_text.clone());
+        // (What was cut before goes from the clipboard by this.)
+        self.cut_held = match cutclip::offer(&paths) {
+            Ok(held) => Some(held),
+            Err(e) => {
+                // Then the text alone, by the window toolkit: enough to
+                // paste them in this window.
+                log::warn!("what was cut is on the clipboard as text only: {e}");
+                ctx.copy_text(self.cut_text.clone());
+                None
+            }
+        };
         self.results
             .set_cut(items.iter().map(|item| item.id).collect());
         let (what, them) = match items.as_slice() {
@@ -1284,8 +1319,14 @@ impl AnythingApp {
 
     /// What was cut stays where it is. Returns whether anything was cut.
     fn forget_cut(&mut self) -> bool {
+        if let Some(held) = self.cut_held.take() {
+            // Off the clipboard of the system, if it is still there: files
+            // that are not cut here are not for a file manager to move.
+            held.withdraw();
+        }
         if !self.cut_text.is_empty() {
-            // The clipboard may well hold it still.
+            // The clipboard may well hold it still, where only the text
+            // was put there.
             self.spent_text = std::mem::take(&mut self.cut_text);
         }
         self.results.set_cut(Default::default());
@@ -1297,6 +1338,58 @@ impl AnythingApp {
     fn copied_other(&mut self) {
         self.forget_cut();
         self.spent_text.clear();
+    }
+
+    /// What was cut is on the clipboard of the system as well, where the
+    /// file manager can paste it, which moves the files, and where other
+    /// programs copy other things. Either ends the cut here.
+    fn look_at_cut(&mut self) {
+        if self.cut.is_empty() {
+            return;
+        }
+        // Somebody else has copied something, or a file manager has moved
+        // the files and emptied the clipboard after that, as some do.
+        if self.cut_held.as_ref().is_some_and(|held| !held.still()) {
+            self.forget_cut();
+            self.spent_text.clear();
+            return;
+        }
+        // Other file managers move the files and leave the clipboard as it
+        // was. So now and then: are they still where they were cut? Asked
+        // off this thread, as they may be on a slow drive, and by one
+        // thread at a time.
+        if self.pasting.is_some()
+            || self.cut_looked_at.elapsed() < CUT_LOOKED_AT_EVERY
+            || self.cut_looking.swap(true, Ordering::Relaxed)
+        {
+            return;
+        }
+        self.cut_looked_at = Instant::now();
+        let paths: Vec<String> = self
+            .cut
+            .iter()
+            .take(CUT_LOOKED_AT)
+            .map(|item| item.path.clone())
+            .collect();
+        let (of, news, ctx, looking) = (
+            self.cut_text.clone(),
+            self.paste_news.0.clone(),
+            self.ctx.clone(),
+            self.cut_looking.clone(),
+        );
+        let spawned = std::thread::Builder::new()
+            .name("cut".into())
+            .spawn(move || {
+                if none_is_there(&paths) {
+                    let _ = news.send(PasteNews::Gone(of));
+                    ctx.request_repaint();
+                }
+                looking.store(false, Ordering::Relaxed);
+            });
+        if let Err(e) = spawned {
+            log::warn!("cannot start a thread: {e}");
+            self.cut_looking.store(false, Ordering::Relaxed);
+        }
     }
 
     /// The folder that the key for pasting means: the one that is
@@ -3547,6 +3640,14 @@ fn undo_key(events: &mut Vec<egui::Event>) -> bool {
 }
 
 /// What the offer to take a move back says it would do.
+/// Is none of these files where its path says? (A link that points
+/// nowhere is there.)
+fn none_is_there(paths: &[String]) -> bool {
+    paths
+        .iter()
+        .all(|path| std::fs::symlink_metadata(path).is_err())
+}
+
 fn undo_hint(made: &moving::Made) -> String {
     let what = match made.moved.as_slice() {
         [(was, _)] => format!(
@@ -4051,6 +4152,9 @@ impl eframe::App for AnythingApp {
         // The index keeps running: whether the program ends is for `main`
         // to decide.
         self.stop_reloader.store(true, Ordering::Relaxed);
+        // What was cut is not cut any more, and goes from the clipboard of
+        // the system, which on Windows and on a Mac outlives the program.
+        self.forget_cut();
         self.desktop.detach();
         // Before the window toolkit lets go of its connection, on which
         // this listens.

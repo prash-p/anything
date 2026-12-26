@@ -7,13 +7,23 @@
 //!
 //! * `text/uri-list` — GNOME Files, Dolphin, and programs in general;
 //! * `x-special/gnome-copied-files` — Nemo, Caja, Thunar, PCManFM and the
-//!   older GNOME Files, which read nothing else;
+//!   older GNOME Files, which read nothing else. Its first line says what
+//!   pasting is to do with the files: `copy`, or `cut`, which moves them;
+//! * `application/x-kde-cutselection` — where Dolphin and the other
+//!   programs of KDE read whether the files were cut;
 //! * as text, the paths, one to a line — so that pasting into a letter or
-//!   a terminal gives something too.
+//!   a terminal gives something too, and so that the program knows its own
+//!   cut again when the key for pasting is pressed in its window (see
+//!   `app.rs`).
 //!
 //! The owner is a thread of this program, so what was copied can be pasted
 //! for as long as the program runs (in the background counts) and nobody
-//! else has copied.
+//! else has copied. Whether that is still so can be asked (`Held`), and
+//! the files can be taken off the clipboard again: files that are no
+//! longer cut must not be moved by the next paste in a file manager.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use x11rb::connection::{Connection as _, RequestConnection as _};
 use x11rb::protocol::xproto::{
@@ -69,9 +79,58 @@ pub(crate) fn drag_forms(paths: &[&str]) -> Vec<Form> {
     forms
 }
 
+/// What this program has on the clipboard, for as long as it is there.
+pub struct Held {
+    /// Until somebody else copies, or the clipboard is emptied.
+    ours: Arc<AtomicBool>,
+    way: Way,
+}
+
+/// Which clipboard it is on.
+enum Way {
+    Wayland,
+    X11 {
+        connection: Arc<RustConnection>,
+        window: Window,
+        clipboard: Atom,
+    },
+}
+
+impl Held {
+    /// Is it still what the clipboard holds?
+    pub fn still(&self) -> bool {
+        self.ours.load(Ordering::Relaxed)
+    }
+
+    /// Take it off the clipboard, which is empty then. What somebody else
+    /// has put there since stays.
+    pub fn withdraw(self) {
+        if !self.still() {
+            return;
+        }
+        let emptied = match &self.way {
+            Way::Wayland => {
+                use wl_clipboard_rs::copy::{clear, ClipboardType, Seat};
+                clear(ClipboardType::Regular, Seat::All).map_err(|e| e.to_string())
+            }
+            Way::X11 {
+                connection,
+                window,
+                clipboard,
+            } => disown(connection, *window, *clipboard).map_err(|e| e.to_string()),
+        };
+        match emptied {
+            // (The thread that hands them out hears of it and ends.)
+            Ok(()) => self.ours.store(false, Ordering::Relaxed),
+            Err(e) => log::warn!("cannot take the files off the clipboard: {e}"),
+        }
+    }
+}
+
 /// Put these files on the clipboard. `cut` marks them to be moved instead of
-/// copied.
-pub fn offer(paths: &[&str], cut: bool) -> Result<(), String> {
+/// copied by whoever pastes them. They are the program's to hand out from
+/// then on; see the top of this file.
+pub fn offer(paths: &[&str], cut: bool) -> Result<Held, String> {
     let forms = forms(paths, cut);
     // A desktop of the newer kind (Wayland), if it lets a program without
     // the keyboard set the clipboard. Not all do; where not, such desktops
@@ -79,28 +138,65 @@ pub fn offer(paths: &[&str], cut: bool) -> Result<(), String> {
     // others, so that way is next.
     if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|name| !name.is_empty()) {
         match wayland(&forms) {
-            Ok(()) => return Ok(()),
+            Ok(held) => return Ok(held),
             Err(e) => log::debug!("no clipboard over Wayland ({e}): trying X11"),
         }
     }
     x11(forms)
 }
 
-fn wayland(forms: &[Form]) -> Result<(), String> {
+fn wayland(forms: &[Form]) -> Result<Held, String> {
     use wl_clipboard_rs::copy::{MimeSource, MimeType, Options, Source};
-    let sources = forms
+    // Every form under its own name, X11's name for text among them:
+    // programs of the older kind that run on such a desktop ask for it.
+    let sources: Vec<MimeSource> = forms
         .iter()
-        // X11's names mean nothing here.
-        .filter(|(name, _)| name.contains('/'))
         .map(|(name, bytes)| MimeSource {
             source: Source::Bytes(bytes.clone().into_boxed_slice()),
             mime_type: MimeType::Specific(name.to_string()),
         })
         .collect();
-    // Served by a thread of the library until somebody else copies.
-    Options::new()
-        .copy_multi(sources)
-        .map_err(|e| e.to_string())
+    let mut options = Options::new();
+    // The library would offer the first form that is called text under
+    // every other name for text as well. The first is the list of
+    // addresses, and whoever asks for text is to get the paths.
+    options.omit_additional_text_mime_types(true);
+    // Handed out by the thread that asks for it, which is one of ours
+    // (below): when the library's call returns there, the clipboard is no
+    // longer ours.
+    options.foreground(true);
+    let ours = Arc::new(AtomicBool::new(false));
+    let (told, hear) = std::sync::mpsc::channel();
+    let handing_out = ours.clone();
+    let spawned = std::thread::Builder::new()
+        .name("clipboard".into())
+        .spawn(move || {
+            let prepared = match options.prepare_copy_multi(sources) {
+                Ok(prepared) => {
+                    handing_out.store(true, Ordering::Relaxed);
+                    let _ = told.send(Ok(()));
+                    prepared
+                }
+                Err(e) => {
+                    let _ = told.send(Err(e.to_string()));
+                    return;
+                }
+            };
+            if let Err(e) = prepared.serve() {
+                log::warn!("the files on the clipboard are no longer handed out: {e}");
+            }
+            handing_out.store(false, Ordering::Relaxed);
+        });
+    if let Err(e) = spawned {
+        log::warn!("cannot start a thread: {e}");
+        return Err("Cannot put the files on the clipboard".to_string());
+    }
+    hear.recv()
+        .map_err(|_| "the thread for the clipboard ended".to_string())??;
+    Ok(Held {
+        ours,
+        way: Way::Wayland,
+    })
 }
 
 x11rb::atom_manager! {
@@ -125,27 +221,51 @@ pub(crate) struct Offer {
 /// The clipboard of an X server, owned through a window that is never
 /// shown.
 struct Owner {
-    connection: RustConnection,
+    /// Shared with whoever may take the files off the clipboard again.
+    connection: Arc<RustConnection>,
     window: Window,
     offer: Offer,
+    /// Until the clipboard is somebody else's.
+    ours: Arc<AtomicBool>,
 }
 
-fn x11(forms: Vec<Form>) -> Result<(), String> {
+fn x11(forms: Vec<Form>) -> Result<Held, String> {
     let owner = Owner::take(forms).map_err(|e| {
         log::warn!("cannot put files on the clipboard: {e}");
         "Cannot put the files on the clipboard".to_string()
     })?;
+    let held = Held {
+        ours: owner.ours.clone(),
+        way: Way::X11 {
+            connection: owner.connection.clone(),
+            window: owner.window,
+            clipboard: owner.offer.selection,
+        },
+    };
     let spawned = std::thread::Builder::new()
         .name("clipboard".into())
         .spawn(move || {
+            let ours = owner.ours.clone();
             if let Err(e) = owner.serve() {
                 log::warn!("the files on the clipboard are no longer handed out: {e}");
             }
+            ours.store(false, Ordering::Relaxed);
         });
-    spawned.map(drop).map_err(|e| {
+    spawned.map(|_| held).map_err(|e| {
         log::warn!("cannot start a thread: {e}");
         "Cannot put the files on the clipboard".to_string()
     })
+}
+
+/// Give the clipboard up, if `window` still owns it: then nobody does, and
+/// there is nothing to paste.
+fn disown(connection: &RustConnection, window: Window, clipboard: Atom) -> X11Result<()> {
+    if connection.get_selection_owner(clipboard)?.reply()?.owner == window {
+        connection
+            .set_selection_owner(x11rb::NONE, clipboard, x11rb::CURRENT_TIME)?
+            .check()?;
+    }
+    Ok(())
 }
 
 pub(crate) type X11Result<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -295,13 +415,15 @@ impl Owner {
         let clipboard = connection.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
         let offer = Offer::take(&connection, window, clipboard, forms)?;
         Ok(Owner {
-            connection,
+            connection: Arc::new(connection),
             window,
             offer,
+            ours: Arc::new(AtomicBool::new(true)),
         })
     }
 
-    /// Answer those who paste, until somebody else copies.
+    /// Answer those who paste, until somebody else copies or the clipboard
+    /// is given up (`disown`).
     fn serve(self) -> X11Result<()> {
         loop {
             match self.connection.wait_for_event()? {

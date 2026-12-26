@@ -518,12 +518,20 @@ Right-click for what can be done with the selection, or use the keys:
     stops it after the file it is at. On the same drive a move is a
     renaming, so a file that is kept online stays as it is.
   - `Esc` takes the cut back, and so does copying anything else, in
-    Anything or in another program: what is cut is also on the clipboard
-    as text, its paths, and `Ctrl+V` moves the files for as long as that
-    is what the clipboard holds. What was cut is forgotten when the
-    window is put away and when Anything quits. It is cut for Anything
-    alone: pasting in a file manager pastes nothing, and in an editor the
-    paths.
+    Anything or in another program. What was cut is forgotten when the
+    window is put away and when Anything quits.
+  - What is cut can be pasted in the file manager as well, which moves
+    the files then: for as long as they are cut here, they are on the
+    clipboard of the system as files that were cut. Explorer reads that
+    on Windows; on Linux GNOME Files, Dolphin, Nemo, Thunar and PCManFM
+    do, and whatever else reads the clipboard as one of them. On a Mac
+    the clipboard holds files without saying that they were cut: the
+    Finder moves them with `Option+Cmd+V` (**Move Item Here**), and
+    copies them with `Cmd+V`. Anything sees that the files have gone and
+    no longer shows them as cut.
+  - Once the cut is taken back, pasted here or forgotten, the files are
+    off the clipboard again: a file manager does not move later what is
+    no longer cut here. In an editor, pasting gives the paths.
   - The index hears of the move at once. (With text marked in the search
     box, `Ctrl+X` and `Ctrl+V` cut and paste that text.)
 - **Undo move** (`Ctrl+Z`) takes the last move back, for two minutes
@@ -1459,7 +1467,9 @@ and can be regenerated with `scripts/make_fixtures.py` (documents),
 `scripts/make_page_fixtures.py` (turned and cropped pages) and
 `scripts/make_ntfs_fixtures.py` (NTFS volumes). `scripts/drag` drags files
 out of the window for real, on screens that nobody sees
-(`scripts/drag/linux-test.sh target/debug /tmp/drag` says what it needs).
+(`scripts/drag/linux-test.sh target/debug /tmp/drag` says what it needs),
+and `scripts/clipboard` cuts files in the window and pastes them in real
+file managers (`scripts/clipboard/linux-test.sh target/debug /tmp/clipboard`).
 The icon is drawn in
 `assets/logo.svg` and `assets/logo-small.svg`; the icon files under
 `assets/` are made from the two by

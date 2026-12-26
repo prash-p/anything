@@ -866,13 +866,47 @@ The window is an immediate-mode egui application.
   files" exactly when the text that arrives is the text that was put
   there: whatever was copied since, here or elsewhere, has taken the cut
   back by then (`clipboard_keys`).
+- `cutclip/` — what is cut, on the clipboard of the system, where the
+  file manager pastes it. One rule holds on all three systems: the files
+  are there as files that were cut for exactly as long as the window
+  shows them as cut. `offer` puts them there together with their paths as
+  text (the text above); what it returns says whether the clipboard is
+  still ours (`still`) and takes the files off it again if it is
+  (`withdraw`), which `forget_cut` does: after `Esc`, a paste here, the
+  window put away, the end of the program. Otherwise a file manager would
+  move, some time later, what nobody remembers having cut. The other way
+  round, `look_at_cut` in `app.rs` forgets the cut when the clipboard has
+  become somebody else's, and when the files are no longer where they
+  were cut, because a file manager has moved them (asked once a second,
+  off the thread of the window: not every file manager empties the
+  clipboard after it has pasted). Where the files cannot be put on the
+  clipboard, the text alone is, by the toolkit, and the cut is for this
+  window only.
+  - Windows (`windows.rs`): `CF_HDROP` with `Preferred DropEffect` set to
+    a move, which is how Explorer itself says "cut", and
+    `CF_UNICODETEXT`. Whether the clipboard is still ours is its sequence
+    number.
+  - macOS (`macos.rs`): one pasteboard item for each file, with its
+    address (`public.file-url`), the first one with the text as well. A
+    pasteboard has no word for "cut": the Finder moves what it holds
+    with `Option+Cmd+V` and copies it with `Cmd+V`. Whether it is still
+    ours is its change count.
+  - Linux: `fileclip.rs`, with the word `cut` where it otherwise says
+    `copy`.
 - `fileclip.rs` — files on the clipboard of a Linux desktop, where the
   program that copied hands out the contents itself: a thread that owns
   the X11 selection (or, where Wayland lets a program without the
   keyboard set the clipboard, the library for that) and answers in the
-  forms that file managers read. On Windows and macOS the clipboard
-  library of the window toolkit does it. Moving to the trash is the
-  `trash` crate on all three.
+  forms that file managers read: the list of addresses, the form of
+  GNOME and its relatives, whose first line says `copy` or `cut`, the
+  mark by which KDE tells the two apart, and the paths as text under
+  every name that text goes by. (Under Wayland the library would add
+  those names itself, to the first form that looks like text, which is
+  the list of addresses: a window that asked for text got addresses or
+  paths as chance had it. So it is told not to, and each name is given
+  the paths.) For copying, the clipboard library of the window toolkit
+  does it on Windows and macOS. Moving to the trash is the `trash` crate
+  on all three.
 - `dragout/` — dragging files out of the window, which the window
   toolkit cannot do: it only takes drops. `results.rs` decides that a
   drag began (the mouse went eight points from where it was pressed on a
@@ -1231,6 +1265,24 @@ takes notes.
   pointer of the CI machines, into a window made with Windows Forms and
   one made with AppKit. CI runs all three after the tests and keeps their
   screenshots.
+
+- Cutting is tested by pasting where people paste: the scripts in
+  `scripts/clipboard` start the program with three files, cut them with
+  the keys, and paste them in the file managers themselves. Then they
+  look where the files are: moved; copied, where they were copied; and
+  untouched after `Esc`, after a paste in the window that was taken back,
+  after another program copied something, after the window was put away
+  and after the program ended. They also read the clipboard, form by
+  form. `linux-test.sh` does it under X11 with each of PCManFM, Thunar,
+  Nemo, GNOME Files and Dolphin that is installed, and under Wayland
+  (`sway`) with Thunar, where it also cuts, pastes in the window and
+  takes back five times over, since what the window was given to paste
+  there used to be a matter of chance. `windows-test.ps1` asks Explorer
+  twice, by the verb of a folder that its menu's "Paste" comes to and in
+  a window of its own with `Ctrl+V`; `mac-test.sh` presses
+  `Option+Cmd+V` and `Cmd+V` in a window of the Finder. CI runs all
+  three. The tests in `cutclip/mod.rs` put files on the real clipboard
+  and read them back with the clipboard library, on all three systems.
 
 - That the window comes back is tested by closing it and asking for it
   again, five times over: `scripts/linux/window-test.sh` does it under X11

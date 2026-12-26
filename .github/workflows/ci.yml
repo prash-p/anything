@@ -228,6 +228,12 @@ jobs:
       - name: Dragging files out of the window on a Mac
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: scripts/drag/mac-test.sh "$RUNNER_TEMP/Applications/Anything.app" "$RUNNER_TEMP/mac"
+      # Files cut in the window and pasted in the Finder, which moves them
+      # with one pair of keys and copies them with another; and pasted in
+      # the window, called off, taken back.
+      - name: Cutting and pasting files on a Mac
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: scripts/clipboard/mac-test.sh "$RUNNER_TEMP/Applications/Anything.app" "$RUNNER_TEMP/mac"
       # The same on Linux, where there are two window systems, on screens
       # that nobody sees: under X11 the program speaks the drag protocol
       # itself, under Wayland the compositor (sway here) carries the drag.
@@ -253,6 +259,20 @@ jobs:
             sway grim jq wtype wl-clipboard
           cargo build --locked --config .github/cargo-ci.toml -p anything -p anything-cli
           scripts/linux/window-test.sh target/debug "$RUNNER_TEMP/drag/window"
+      # Files cut in the window and pasted in the file managers of Linux
+      # desktops, each of which reads the clipboard in its own way: those
+      # of GNOME, Cinnamon, Xfce, LXDE and KDE under X11, and one under
+      # Wayland. (Its pictures are kept with those of the drags.)
+      - name: Cutting and pasting files on Linux
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          sudo apt-get install -y -q --no-install-recommends \
+            xvfb openbox xdotool xclip imagemagick dbus-daemon \
+            libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libegl1 libgles2 libvulkan1 mesa-vulkan-drivers \
+            sway grim jq wtype wl-clipboard \
+            pcmanfm thunar nemo nautilus dolphin gvfs
+          cargo build --locked --config .github/cargo-ci.toml -p anything -p anything-cli
+          scripts/clipboard/linux-test.sh target/debug "$RUNNER_TEMP/drag/clipboard"
       # The AppImage for Linux, put together as a release puts it together
       # and started the way its user starts it: mounted and unpacking
       # itself, as the application and as the command line tool, and on a
@@ -292,6 +312,15 @@ jobs:
           cargo build --locked --config .github/cargo-ci.toml -p anything -p anything-cli
           if ($LASTEXITCODE -ne 0) { exit 1 }
           scripts/windows/window-test.ps1 target/debug "$env:RUNNER_TEMP/drag/window"
+      # Files cut in the window and pasted in Explorer, by its verb for
+      # pasting and in a window of its own.
+      - name: Cutting and pasting files on Windows
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          cargo build --locked --config .github/cargo-ci.toml -p anything -p anything-cli
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          scripts/clipboard/windows-test.ps1 target/debug "$env:RUNNER_TEMP/drag/clipboard"
       # The machines here run as administrator; people mostly do not. A
       # user made for the occasion, with no more rights than Users have,
       # indexes a folder into the index of their own account and searches it.

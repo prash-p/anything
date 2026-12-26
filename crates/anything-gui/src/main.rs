@@ -5,6 +5,7 @@
 mod app;
 mod appimage;
 mod complete;
+mod cutclip;
 mod desktop;
 mod dragout;
 #[cfg(all(unix, not(target_os = "macos")))]

@@ -1,5 +1,29 @@
 # What changed
 
+## Unreleased
+
+- **What is cut can be pasted in the file manager**
+  ([#47](https://github.com/prash-p/anything/pull/47)). In 0.13.0 files
+  that were cut could only be pasted in Anything itself: the clipboard
+  held their paths as text, which a file manager makes nothing of. Now
+  they are on the clipboard as files that were cut, and pasting them in
+  the file manager moves them:
+  - on Windows in Explorer;
+  - on Linux in GNOME Files, Dolphin, Nemo, Thunar and PCManFM, under X11
+    and under Wayland;
+  - on a Mac in the Finder, which moves what is on the clipboard with
+    `Option+Cmd+V` and copies it with `Cmd+V` (a Mac's clipboard does not
+    say that files were cut).
+- The files are on the clipboard for exactly as long as they are cut:
+  after `Esc`, a paste in Anything, or when the window is put away or
+  Anything quits, they are taken off it, so that a file manager cannot
+  move later what is no longer cut. When a file manager has moved them,
+  Anything no longer shows them as cut.
+- Under Wayland, files that were copied in Anything were pasted into a
+  text field as their paths at one time and as their addresses
+  (`file://…`) at another, as chance had it. Now it is always the paths,
+  as it is under X11.
+
 ## 0.13.0
 
 - **Files and folders can be cut and pasted, to move them**
