@@ -31,13 +31,15 @@ pub(crate) type Form = (&'static str, Vec<u8>);
 
 pub(crate) const URI_LIST: &str = "text/uri-list";
 const COPIED_FILES: &str = "x-special/gnome-copied-files";
+const KDE_CUT_SELECTION: &str = "application/x-kde-cutselection";
 /// The names that text goes by, the last being X11's own. (Its older ones,
 /// `STRING` and `TEXT`, promise an encoding that the name of a file need
 /// not fit into; every asker of the last thirty years knows this one.)
 const TEXT: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
 
-/// What is offered for these files (absolute paths).
-fn forms(paths: &[&str]) -> Vec<Form> {
+/// What is offered for these files (absolute paths). `cut` marks them to be
+/// moved instead of copied.
+fn forms(paths: &[&str], cut: bool) -> Vec<Form> {
     let uris: Vec<String> = paths.iter().map(|path| file_uri(path)).collect();
     // Lines of a URI list end as lines do on the network, the last too.
     let mut uri_list = String::new();
@@ -48,28 +50,29 @@ fn forms(paths: &[&str]) -> Vec<Form> {
     // What is to be done with the files on pasting, then the files; no end
     // of line after the last, which older file managers take for a file
     // without a name.
-    let copied = format!("copy\n{}", uris.join("\n"));
+    let verb = if cut { "cut" } else { "copy" };
+    let copied = format!("{verb}\n{}", uris.join("\n"));
     let text = paths.join("\n");
     let mut forms = vec![
         (URI_LIST, uri_list.into_bytes()),
         (COPIED_FILES, copied.into_bytes()),
+        (KDE_CUT_SELECTION, vec![if cut { b'1' } else { b'0' }]),
     ];
     forms.extend(TEXT.map(|name| (name, text.clone().into_bytes())));
     forms
 }
 
-/// What is offered for files that are dragged: the same, without the form
-/// that says what pasting is to do with them, which is the clipboard's.
+/// What is offered for files that are dragged, without operation markers.
 pub(crate) fn drag_forms(paths: &[&str]) -> Vec<Form> {
-    let mut forms = forms(paths);
-    forms.retain(|(name, _)| *name != COPIED_FILES);
+    let mut forms = forms(paths, false);
+    forms.retain(|(name, _)| *name != COPIED_FILES && *name != KDE_CUT_SELECTION);
     forms
 }
 
-/// Put these files on the clipboard. They are the program's to hand out
-/// from then on; see the top of this file.
-pub fn offer(paths: &[&str]) -> Result<(), String> {
-    let forms = forms(paths);
+/// Put these files on the clipboard. `cut` marks them to be moved instead of
+/// copied.
+pub fn offer(paths: &[&str], cut: bool) -> Result<(), String> {
+    let forms = forms(paths, cut);
     // A desktop of the newer kind (Wayland), if it lets a program without
     // the keyboard set the clipboard. Not all do; where not, such desktops
     // carry what a program of the older kind (X11) copies over to the
@@ -323,22 +326,39 @@ mod tests {
 
     #[test]
     fn files_are_offered_in_the_forms_that_file_managers_read() {
-        let forms = forms(&["/home/me/a b.txt", "/home/me/Fotos/Zürich.jpg"]);
-        let of = |name: &str| {
-            let (_, bytes) = forms.iter().find(|(form, _)| *form == name).unwrap();
-            String::from_utf8(bytes.clone()).unwrap()
-        };
-        assert_eq!(
-            of("text/uri-list"),
-            "file:///home/me/a%20b.txt\r\nfile:///home/me/Fotos/Z%C3%BCrich.jpg\r\n"
-        );
-        assert_eq!(
-            of("x-special/gnome-copied-files"),
-            "copy\nfile:///home/me/a%20b.txt\nfile:///home/me/Fotos/Z%C3%BCrich.jpg"
-        );
-        for text in TEXT {
-            assert_eq!(of(text), "/home/me/a b.txt\n/home/me/Fotos/Zürich.jpg");
+        let paths = &["/home/me/a b.txt", "/home/me/Fotos/Zürich.jpg"];
+        let uri_list = "file:///home/me/a%20b.txt\r\nfile:///home/me/Fotos/Z%C3%BCrich.jpg\r\n";
+        let uris = "file:///home/me/a%20b.txt\nfile:///home/me/Fotos/Z%C3%BCrich.jpg";
+        let text = "/home/me/a b.txt\n/home/me/Fotos/Zürich.jpg";
+        for (cut, verb, kde) in [(false, "copy", b'0'), (true, "cut", b'1')] {
+            let forms = forms(paths, cut);
+            let of = |name: &str| {
+                let (_, bytes) = forms.iter().find(|(form, _)| *form == name).unwrap();
+                String::from_utf8(bytes.clone()).unwrap()
+            };
+            assert_eq!(of(URI_LIST), uri_list);
+            assert_eq!(of(COPIED_FILES), format!("{verb}\n{uris}"));
+            assert_eq!(
+                forms
+                    .iter()
+                    .find(|(name, _)| *name == KDE_CUT_SELECTION)
+                    .unwrap()
+                    .1,
+                [kde]
+            );
+            for text_name in TEXT {
+                assert_eq!(of(text_name), text);
+            }
+            assert_eq!(forms.len(), 3 + TEXT.len());
         }
-        assert_eq!(forms.len(), 2 + TEXT.len());
+    }
+
+    #[test]
+    fn drag_offers_no_operation_form() {
+        let forms = drag_forms(&["/home/me/a.txt"]);
+        assert!(forms
+            .iter()
+            .all(|(name, _)| *name != COPIED_FILES && *name != KDE_CUT_SELECTION));
+        assert!(forms.iter().any(|(name, _)| *name == URI_LIST));
     }
 }

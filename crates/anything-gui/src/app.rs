@@ -1244,7 +1244,7 @@ impl AnythingApp {
 
     /// Mark what is selected to be moved: to the folder it is pasted into.
     /// Until then nothing happens to the files.
-    fn cut_files(&mut self, ctx: &egui::Context) {
+    fn cut_files(&mut self, _ctx: &egui::Context) {
         let items = self.targets();
         if items.is_empty() {
             return;
@@ -1257,6 +1257,11 @@ impl AnythingApp {
         let paths: Vec<&str> = items.iter().map(|item| item.path.as_str()).collect();
         self.cut_text = paths.join("\n");
         self.spent_text.clear();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if let Err(e) = crate::fileclip::offer(&paths, true) {
+            log::warn!("cannot put the cut files on the clipboard: {e}");
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
         ctx.copy_text(self.cut_text.clone());
         self.results
             .set_cut(items.iter().map(|item| item.id).collect());
