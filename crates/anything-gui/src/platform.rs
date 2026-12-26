@@ -491,7 +491,7 @@ pub fn copy_files(paths: &[String]) -> Result<usize, String> {
         });
     }
     #[cfg(all(unix, not(target_os = "macos")))]
-    crate::fileclip::offer(&existing)?;
+    crate::fileclip::offer(&existing, false)?;
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     {
         let failed = |e: arboard::Error| {
