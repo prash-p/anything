@@ -72,14 +72,23 @@ struct Key {
     options: SearchOptions,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TextSource {
+    Indexed,
+    Extra(String),
+}
+
 struct Job {
     key: Key,
     plan: Arc<ContentPlan>,
+    path: PathBuf,
+    source: TextSource,
 }
 
 struct Done {
     key: Key,
     preview: Option<Preview>,
+    note: Option<&'static str>,
 }
 
 struct Loaded {
@@ -211,10 +220,33 @@ impl PreviewPane {
         let worker = {
             let (engine, ctx) = (engine.clone(), ctx.clone());
             Latest::spawn("preview", move |job: Job| {
-                let preview = engine.preview(&job.plan, job.key.id, MAX_TEXT_BYTES, MAX_MATCHES);
+                let (preview, note) = match &job.source {
+                    TextSource::Indexed => (
+                        engine.preview(&job.plan, job.key.id, MAX_TEXT_BYTES, MAX_MATCHES),
+                        None,
+                    ),
+                    TextSource::Extra(ext) => {
+                        let result = anything_core::preview_data::previewer_for_ext(ext)
+                            .and_then(|p| p.text(&job.path));
+                        match result {
+                            Some(Ok(text)) => (
+                                Some(Preview {
+                                    text,
+                                    highlights: Vec::new(),
+                                    truncated: false,
+                                    page_starts: Vec::new(),
+                                }),
+                                None,
+                            ),
+                            Some(Err(_)) => (None, Some("Could not read preview data.")),
+                            None => (None, Some("No preview available for this file type.")),
+                        }
+                    }
+                };
                 let _ = tx.send(Done {
                     key: job.key,
                     preview,
+                    note,
                 });
                 ctx.request_repaint();
             })
@@ -281,8 +313,24 @@ impl PreviewPane {
         self.part = 0;
         self.current_match = 0;
         self.scroll_to_match = false;
+        let ext = row
+            .info
+            .name
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let extra = anything_core::preview_data::previewer_for_ext(&ext).filter(|p| p.has_text());
         self.body = if row.info.is_dir {
             Body::Note("Folder")
+        } else if extra.is_some() {
+            self.worker.submit(Job {
+                key: key.clone(),
+                plan: set.results.plan.clone(),
+                path: PathBuf::from(&row.path),
+                source: TextSource::Extra(ext.clone()),
+            });
+            Body::Loading
         } else {
             let picture = row.info.kind == Some(ContentKind::Image);
             match row.info.content {
@@ -291,6 +339,8 @@ impl PreviewPane {
                     self.worker.submit(Job {
                         key: key.clone(),
                         plan: set.results.plan.clone(),
+                        path: PathBuf::from(&row.path),
+                        source: TextSource::Indexed,
                     });
                     Body::Loading
                 }
@@ -304,7 +354,9 @@ impl PreviewPane {
                     "No text could be read from this file. It may be encrypted, damaged, \
                      not a text document, or a scan without legible writing.",
                 ),
-                ContentState::None => Body::Note("The contents of this file type are not indexed."),
+                ContentState::None => archive_note(&ext).map(Body::Note).unwrap_or(Body::Note(
+                    "The contents of this file type are not indexed.",
+                )),
             }
         };
         match (&mut self.paged, paged_kind(&row)) {
@@ -332,7 +384,10 @@ impl PreviewPane {
                 .is_some_and(|row| row.info.content == ContentState::Scanned);
             self.body = match done.preview {
                 None if scan => Body::Note(WAITING_FOR_RECOGNITION),
-                None => Body::Note("The text of this file is not available."),
+                None => Body::Note(
+                    done.note
+                        .unwrap_or("The text of this file is not available."),
+                ),
                 Some(preview) => {
                     let parts = paginate(&preview.text, PART_BYTES);
                     let loaded = Loaded { preview, parts };
@@ -884,10 +939,13 @@ fn paged_kind(row: &RowInfo) -> Option<bool> {
     }
     let name = &row.info.name;
     if filetypes::content_kind_for_name(name) == Some(ContentKind::Pdf) {
-        Some(false)
-    } else {
-        filetypes::is_ocr_image_name(name).then_some(true)
+        return Some(false);
     }
+    if filetypes::is_ocr_image_name(name) {
+        return Some(true);
+    }
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    anything_core::preview_data::previewer_for_ext(&ext).and_then(|p| p.has_cover().then_some(true))
 }
 
 /// Two widths in pixels that one drawing serves.
@@ -1000,6 +1058,18 @@ fn current_spot(marks: &Marks, current: usize) -> Option<usize> {
         .map(|(index, _)| index)
         .collect();
     places.get(nth).or(places.last()).copied()
+}
+
+fn archive_note(ext: &str) -> Option<&'static str> {
+    match ext {
+        "cbz" => Some("Comic book archive (CBZ). The cover is shown when available."),
+        "cbr" => Some(
+            "Comic book archive (CBR/RAR) is not previewed yet (no safe in-process RAR reader).",
+        ),
+        "rar" => Some("RAR archives are not previewed yet (no safe in-process RAR reader)."),
+        "7z" => Some("7z archives are not previewed yet."),
+        _ => None,
+    }
 }
 
 fn describe(row: &RowInfo) -> &'static str {
@@ -1267,5 +1337,17 @@ mod tests {
         assert!(near(1100, 1000));
         assert!(!near(1000, 1300));
         assert!(!near(640, 0));
+    }
+
+    #[test]
+    fn special_sources_cover_requested_formats() {
+        assert!(anything_core::preview_data::previewer_for_ext("zip").is_some_and(|p| p.has_text()));
+        assert!(anything_core::preview_data::previewer_for_ext("epub")
+            .is_some_and(|p| p.has_text() && p.has_cover()));
+        assert!(anything_core::preview_data::previewer_for_ext("mp4").is_some_and(|p| p.has_text()));
+        assert!(anything_core::preview_data::previewer_for_ext("m4a").is_some_and(|p| p.has_text()));
+        assert!(anything_core::preview_data::previewer_for_ext("png").is_none());
+        assert!(archive_note("cbr").is_some());
+        assert!(archive_note("7z").is_some());
     }
 }

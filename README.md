@@ -619,14 +619,17 @@ off, which also forgets them.
 
 Select a result, and the pane on the right shows what was found in it.
 
-- **PDFs, scans and pictures are shown as they look**, a page at a time,
-  with every match marked where it is written. That includes scanned pages
-  and pictures, whose words come from text recognition. `F3` and `Shift+F3`
-  step from match to match, turning the pages as they go; the arrows around
-  "Page 3 of 12" turn them by hand; **−** and **+**, or `Ctrl` and the
-  mouse wheel, change the size. **Text** shows the plain text of the
-  document instead and **Page** the page again; the choice is remembered.
-- **Everything else is shown as its text**, with the matches highlighted.
+- **PDFs, scans, pictures, EPUB covers and CBZ comic pages are shown as
+  they look**, a page at a time, with every match marked where it is
+  written. That includes scanned pages and pictures, whose words come from
+  text recognition. `F3` and `Shift+F3` step from match to match, turning
+  the pages as they go; the arrows around "Page 3 of 12" turn them by
+  hand; **−** and **+**, or `Ctrl` and the mouse wheel, change the size.
+  **Text** shows the plain text of the document instead and **Page** the
+  page again; the choice is remembered.
+- **Other files are shown as their text**, with the matches highlighted.
+  ZIP archives show a bounded content tree, and MP4/M4A/MOV files show
+  basic media metadata.
 - **Opening lands on the page.** `Enter` or **Open** opens a PDF at the page
   the preview is showing, when the viewer can be told the page: Evince,
   Atril, Xreader, Papers, Okular, zathura, qpdfview, MuPDF, Firefox and the

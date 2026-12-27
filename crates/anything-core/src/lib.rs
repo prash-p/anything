@@ -20,6 +20,7 @@ pub mod ntfs;
 pub mod ocr;
 pub mod pageview;
 pub mod place;
+pub mod preview_data;
 pub mod query;
 pub mod search;
 pub mod table;
