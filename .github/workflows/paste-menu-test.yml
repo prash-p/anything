@@ -1,0 +1,82 @@
+name: Paste menu test
+
+# Tries "Paste" in the menu that a click with the right button brings on a
+# text field, as pull request 49 adds it: in the real window, on Windows
+# and on a Mac. What is built is main with the pull request merged into
+# it, as it would be after merging; the tests themselves are the ones of
+# this branch (scripts/textmenu).
+on:
+  push:
+    branches: [claude/stoic-thompson-f4o060]
+    paths:
+      - ".github/workflows/paste-menu-test.yml"
+      - "scripts/textmenu/**"
+  workflow_dispatch:
+
+concurrency:
+  group: paste-menu-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+  PULL_REQUEST: 49
+
+jobs:
+  paste-menu:
+    name: Paste menu (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+          - name: macOS
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Main with the pull request merged into it
+        shell: bash
+        run: |
+          git fetch origin "refs/pull/$PULL_REQUEST/head"
+          git -c user.name=test -c user.email=test@example.invalid merge --no-edit FETCH_HEAD
+          git log --oneline -4
+          git diff --stat HEAD^1 HEAD
+          test -f crates/anything-gui/src/text_input.rs
+      # The tests, which are not part of what is tested.
+      - uses: actions/checkout@v7
+        with:
+          path: harness
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --config .github/cargo-ci.toml -p anything -p anything-cli
+      - name: Paste in the menu of a text field on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: harness/scripts/textmenu/windows-test.ps1 target/debug "$env:RUNNER_TEMP/textmenu"
+      - name: Paste in the menu of a text field on a Mac
+        if: runner.os == 'macOS'
+        run: |
+          packaging/macos/package.sh target/debug "$RUNNER_TEMP/dist"
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf "$RUNNER_TEMP"/dist/*.tar.gz -C "$RUNNER_TEMP/unpacked" --strip-components=1
+          harness/scripts/textmenu/mac-test.sh "$RUNNER_TEMP/unpacked/Anything.app" "$RUNNER_TEMP/textmenu"
+      - name: Keep the screenshots
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: textmenu-${{ matrix.name }}
+          path: ${{ runner.temp }}/textmenu
+          if-no-files-found: warn
